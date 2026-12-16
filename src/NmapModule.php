@@ -162,14 +162,49 @@ function vs_nmap_binary(): ?string
     if (DIRECTORY_SEPARATOR === '\\') {
         $candidates = array_merge($candidates, [
             'C:\\Program Files\\Nmap\\nmap.exe',
+            'C:\\Program Files\\Nmap\\bin\\nmap.exe',
             'C:\\Program Files (x86)\\Nmap\\nmap.exe',
+            'C:\\Program Files (x86)\\Nmap\\bin\\nmap.exe',
         ]);
+        $pf   = (string)getenv('ProgramFiles');
+        $pf86 = (string)getenv('ProgramFiles(x86)');
+        $lad  = (string)getenv('LOCALAPPDATA');
+        if ($pf !== '') {
+            $candidates[] = $pf . '\\Nmap\\nmap.exe';
+            $candidates[] = $pf . '\\Nmap\\bin\\nmap.exe';
+        }
+        if ($pf86 !== '') {
+            $candidates[] = $pf86 . '\\Nmap\\nmap.exe';
+            $candidates[] = $pf86 . '\\Nmap\\bin\\nmap.exe';
+        }
+        if ($lad !== '') {
+            $candidates[] = $lad . '\\Programs\\Nmap\\nmap.exe';
+            $candidates[] = $lad . '\\Programs\\Nmap\\bin\\nmap.exe';
+        }
         if (function_exists('shell_exec')) {
-            $where = @shell_exec('where nmap 2>NUL');
+            $where = @shell_exec('where.exe nmap 2>NUL');
+            if (!is_string($where) || trim($where) === '') {
+                $where = @shell_exec('where nmap 2>NUL');
+            }
             if (is_string($where)) {
                 foreach (preg_split('/\r?\n/', $where) as $line) {
                     if (trim($line) !== '') {
                         $candidates[] = trim($line);
+                    }
+                }
+            }
+            // Windows installers register Nmap under the uninstall key with an
+            // InstallLocation value; read it in case PATH was never refreshed.
+            foreach ([
+                'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Nmap',
+                'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Nmap',
+            ] as $regKey) {
+                $out = @shell_exec('reg query "' . $regKey . '" /v InstallLocation 2>NUL');
+                if (is_string($out) && preg_match('/InstallLocation\s+REG_\w+\s+(.+)/i', $out, $m)) {
+                    $loc = rtrim(trim($m[1]), "\\/");
+                    if ($loc !== '') {
+                        $candidates[] = $loc . '\\nmap.exe';
+                        $candidates[] = $loc . '\\bin\\nmap.exe';
                     }
                 }
             }
@@ -405,7 +440,9 @@ function vs_nmap_status(): array
         'enabled'      => vs_nmap_enabled(),
         'install_hint' => $binary !== null
             ? 'Nmap is installed and ready.'
-            : 'Install nmap (apt-get install nmap / winget install Insecure.Nmap) or set NMAP_PATH.',
+            : (DIRECTORY_SEPARATOR === '\\'
+                ? 'Nmap was not found. Install it with "winget install Insecure.Nmap" (or the official installer), then restart PHP/your shell; or run VulnScope Pro with Docker, which bundles Nmap; or set NMAP_PATH to nmap.exe. Without Nmap the scanner uses the labelled PHP socket fallback.'
+                : 'Nmap was not found. Install it with "apt-get install nmap" (or your package manager) or set NMAP_PATH; the Docker image bundles Nmap. Without Nmap the scanner uses the labelled PHP socket fallback.'),
     ];
 }
 

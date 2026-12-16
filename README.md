@@ -46,7 +46,9 @@ Deep scans accept `profile=quick|balanced|deep` (default `balanced`), which boun
 | `balanced` | 20 | 100 | 2 | Default assessment |
 | `deep` | 35 | 180 | 3 | Maximum coverage |
 
-`POST safe=1` disables time-based active checks. `POST skip_fuzz=1` skips directory brute forcing.
+The UI exposes three scan modes: **Deep Scan** (`?action=deep`), **Nmap** (`?action=nmap`) and **CVE Intelligence** (`?action=scan`); the remaining endpoints stay available via the API.
+
+Safe mode is **off by default** — scans run the full active rule set and the Nmap `vuln` NSE category. Send `POST safe=1` to opt into safe mode (disables time-based/blind differential active checks and limits NSE to the read-only allowlist). `POST skip_fuzz=1` skips directory brute forcing.
 Deep scans additionally accept `POST context_id=<id>` (authenticated scan context) and `POST policy=<id|name>` (custom scan policy).
 
 ### Nmap profiles
@@ -57,14 +59,14 @@ Deep scans additionally accept `POST context_id=<id>` (authenticated scan contex
 |-------|--------|-------|
 | `profile` | `fast`, `service`, `vuln`, `full` | `fast` = top 100 ports, `service` = top 1000 + `-sV`, `vuln` = service scan + full `vuln` NSE category, `full` = all 65,535 TCP ports |
 | `ports` | `80,443,8000-8100`, `all` | Overrides the profile port selection |
-| `scripts` | NSE expression | Custom scripts (validated); defaults to a safe vulnerability subset |
+| `scripts` | NSE expression | Custom scripts (validated); defaults to the `vuln` category (or the read-only subset with `safe=1`) |
 | `nse` | `1` / `0` | Enable/disable NSE scripts |
-| `safe` | `1` / `0` | `1` prevents an intrusive `vuln` profile from running |
+| `safe` | `1` / `0` | Default `0`; `1` prevents an intrusive `vuln` profile/scripts from running |
 | `os` | `1` / `0` | Enable OS detection (`-O`); requires raw-socket capability |
 | `timeout` | seconds | Wall-clock budget (20–600) |
 | `fallback` | `1` / `0` | Allow the native socket probe when Nmap is unavailable |
 
-The deep-scan profiles map to Nmap as follows: `quick → fast` (no NSE), `balanced` and `deep → service` with a conservative read-only NSE subset. The scanner never invents a product/version from a port number; CVE lookup only runs on real Nmap CPEs or detected product/version strings.
+The deep-scan profiles map to Nmap as follows: `quick` uses `fast` (no NSE); `balanced` and `deep` use `service` with the full `vuln` NSE category by default, or the read-only NSE allowlist when `safe=1`. The scanner never invents a product/version from a port number; CVE lookup only runs on real Nmap CPEs or detected product/version strings.
 
 ---
 
@@ -137,7 +139,7 @@ Hazard bands: `critical / high / elevated / moderate / low`, surfaced on vulnera
 - IDOR heuristic on numeric object identifiers
 - Risky HTTP methods, TRACE/XST, backup/source artifacts
 - JNDI lookup / Log4Shell (`${jndi:...}` with DNS-verify marker)
-- SSRF / cloud metadata probing (`169.254.169.254` paths with safe-mode naming)
+- SSRF / cloud metadata probing (`169.254.169.254` paths with explicit metadata-response verification)
 - XXE file-disclosure payloads on XML-accepting parameters
 - NoSQL injection (Mongo `$ne`/`$regex` operators with error + differential signals)
 - LDAP filter injection (FFE7 error-signature heuristic)
@@ -148,8 +150,8 @@ Hazard bands: `critical / high / elevated / moderate / low`, surfaced on vulnera
 - By design, POST forms containing passwords or state-changing keywords are **never** fuzzed
 
 **Intelligence**
-- NVD, CIRCL, OpenCVE, Shodan, Censys (optional keys)
-- Vulnerability-Lookup (CIRCL public API) for CVE detail, vendor/product search and references
+- NVD 2.0 (public, keyless; optional key for higher rate limits), OpenCVE, Shodan, Censys (optional keys)
+- Vulnerability-Lookup (CIRCL public API) for CVE detail, vendor/product search and references (CIRCL VL, EPSS and KEV need no API key)
 - EPSS exploit probability and CISA KEV status, with automatic severity escalation for KEV entries
 - Exploit-hazard enrichment on finding cards (30-day probability with band colouring)
 - Local SQLite caching for all upstream lookups

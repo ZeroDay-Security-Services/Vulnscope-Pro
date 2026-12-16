@@ -78,7 +78,7 @@ RUN sed -ri -e 's!/var/www/html!${APACHE_DOCUMENT_ROOT}!g' \
 RUN chown -R www-data:www-data /var/www/html \
     && chmod 644 /var/www/html/public/index.php /var/www/html/public/api.php \
     && touch /var/www/vulnscope_v2.sqlite \
-    && chown www-data:www-data /var/www/vulnscope_v2.sqlite
+    && chown www-data:www-data /var/www /var/www/vulnscope_v2.sqlite
 
 EXPOSE 80
 

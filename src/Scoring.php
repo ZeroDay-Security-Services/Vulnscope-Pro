@@ -6,10 +6,15 @@ declare(strict_types=1);
 
 function get_api_status() {
     return [
-        'nvd'     => NVD_API_KEY      ? 'configured' : 'missing',
-        'shodan'  => SHODAN_API_KEY   ? 'configured' : 'missing',
-        'censys'  => CENSYS_API_TOKEN ? 'configured' : 'missing',
-        'opencve' => (OPENCVE_USER && OPENCVE_PASS) ? 'configured' : 'missing',
+        // NVD API 2.0 works without a key (rate-limited); a key only raises limits.
+        'nvd'        => NVD_API_KEY ? 'configured' : 'public API',
+        'shodan'     => SHODAN_API_KEY   ? 'configured' : 'missing',
+        'censys'     => CENSYS_API_TOKEN ? 'configured' : 'missing',
+        'opencve'    => (OPENCVE_USER && OPENCVE_PASS) ? 'configured' : 'missing',
+        // Public, keyless sources are always available when the host has network.
+        'vulnlookup' => 'configured',
+        'epss'       => 'configured',
+        'kev'        => 'configured',
     ];
 }
 

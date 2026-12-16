@@ -265,13 +265,18 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
     $cookie = vs_sanitize_cookie((string)($opts['cookie'] ?? ''));
     $stages = [];
 
+    // Safe mode is explicit opt-in; the default assessment is non-safe.
+    $safeMode = !empty($opts['safe']);
+    $opts['safe'] = $safeMode;
+    $opts['aggressive'] = !$safeMode;
+
     // ---- 1. Recon ------------------------------------------------------
     $reconStart = microtime(true);
-    $nmapProfile = $profileName === 'quick' ? 'fast' : 'service';
+    $nmapProfile = $profileName === 'quick' ? 'fast' : ($safeMode ? 'service' : 'vuln');
     $nmapOpts = [
         'profile'  => $nmapProfile,
-        'scripts'  => $profileName === 'quick' ? '' : vs_nmap_safe_scripts(),
-        'safe'     => true,
+        'scripts'  => $profileName === 'quick' ? '' : ($safeMode ? vs_nmap_safe_scripts() : 'vuln'),
+        'safe'     => $safeMode,
         'fallback' => true,
         'timeout'  => $profileName === 'quick' ? 120 : 240,
     ];
@@ -428,6 +433,7 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
             'scan_policy'    => $policy['name'] ?? 'built-in default',
             'duration_ms'    => (int)((microtime(true) - $t0) * 1000),
             'cookie_used'    => $cookie !== '',
+            'safe_mode'      => $safeMode,
             'intel_error'    => $intelError,
         ],
         'severity_distribution' => $dist,

@@ -219,7 +219,8 @@ function vl_normalize(array $rec, string $fallback_id = ''): array
     [$cvss, $vector] = vl_cvss($rec);
 
     $summary = (string)vl_pick($rec, [
-        'summary', 'details', 'description', 'containers.cna.descriptions.0.value',
+        'summary', 'details', 'description', 'descriptions.0.value',
+        'containers.cna.descriptions.0.value',
     ], 'No description available.');
 
     $cwe = [];
@@ -292,7 +293,80 @@ function vl_normalize(array $rec, string $fallback_id = ''): array
     ];
 }
 
-/** Full CVE record: VulnLookup + EPSS + KEV + local CWE description. */
+/**
+ * Keyless NVD API 2.0 fallback for a single CVE when Vulnerability-Lookup is
+ * unreachable or has no record for the ID. Returns a normalized record or null.
+ */
+function vl_nvd_cve_fallback(string $cve_id): ?array
+{
+    $headers = (defined('NVD_API_KEY') && NVD_API_KEY !== '') ? ['apiKey: ' . NVD_API_KEY] : [];
+    $data = safe_curl(NVD_API_BASE . '?cveId=' . rawurlencode($cve_id), $headers, null, 15);
+    $cve = $data['vulnerabilities'][0]['cve'] ?? null;
+    if (!is_array($cve)) {
+        return null;
+    }
+    $score = 0.0;
+    $vector = '';
+    foreach (['cvssMetricV31', 'cvssMetricV30', 'cvssMetricV2'] as $mk) {
+        if (!empty($cve['metrics'][$mk][0]['cvssData']['baseScore'])) {
+            $score = (float)$cve['metrics'][$mk][0]['cvssData']['baseScore'];
+            $vector = (string)($cve['metrics'][$mk][0]['cvssData']['vectorString'] ?? '');
+            break;
+        }
+    }
+    $desc = '';
+    foreach (($cve['descriptions'] ?? []) as $d) {
+        if (($d['lang'] ?? '') === 'en') {
+            $desc = (string)($d['value'] ?? '');
+            break;
+        }
+    }
+    $cwe = [];
+    foreach (($cve['weaknesses'] ?? []) as $w) {
+        foreach (($w['description'] ?? []) as $d) {
+            if (preg_match('/CWE-\d+/i', (string)($d['value'] ?? ''), $m)) {
+                $cwe[] = strtoupper($m[0]);
+            }
+        }
+    }
+    $refs = [];
+    foreach (array_slice($cve['references'] ?? [], 0, 12) as $r) {
+        if (!empty($r['url'])) {
+            $refs[] = (string)$r['url'];
+        }
+    }
+    $cpes = [];
+    foreach (($cve['configurations'] ?? []) as $cfg) {
+        foreach (($cfg['nodes'] ?? []) as $node) {
+            foreach (($node['cpeMatch'] ?? []) as $m) {
+                if (!empty($m['criteria'])) {
+                    $cpes[] = (string)$m['criteria'];
+                }
+            }
+        }
+    }
+    return [
+        'id'         => (string)($cve['id'] ?? $cve_id),
+        'title'      => '',
+        'summary'    => $desc !== '' ? $desc : 'No description available.',
+        'cvss'       => $score,
+        'vector'     => $vector,
+        'severity'   => classify_severity($score),
+        'cwe'        => array_values(array_unique($cwe)),
+        'cwe_list'   => array_values(array_unique($cwe)),
+        'capec'      => [],
+        'cpes'       => array_slice(array_values(array_unique($cpes)), 0, 25),
+        'references' => array_values(array_unique($refs)),
+        'sources'    => ['NVD'],
+        'aliases'    => [],
+        'published'  => substr((string)($cve['published'] ?? ''), 0, 10),
+        'modified'   => substr((string)($cve['lastModified'] ?? ''), 0, 10),
+        'exploited'  => false,
+        'not_found'  => false,
+    ];
+}
+
+/** Full CVE record: VulnLookup + NVD fallback + EPSS + KEV + local CWE description. */
 function vl_lookup_cve(string $cve_id): ?array
 {
     $cve_id = strtoupper(trim($cve_id));
@@ -301,24 +375,39 @@ function vl_lookup_cve(string $cve_id): ?array
     }
 
     $raw = vl_get('vulnerability/' . rawurlencode($cve_id), 43200);
-    $record = is_array($raw) ? vl_normalize($raw, $cve_id) : [
-        'id'         => $cve_id,
-        'title'      => '',
-        'summary'    => 'No local or upstream record available.',
-        'cvss'       => 0.0,
-        'vector'     => '',
-        'severity'   => 'Unknown',
-        'cwe'        => [],
-        'cwe_list'   => [],
-        'capec'      => [],
-        'cpes'       => [],
-        'references' => [],
-        'sources'    => [],
-        'aliases'    => [],
-        'published'  => '',
-        'modified'   => '',
-        'exploited'  => false,
-    ];
+    $hasRecord = is_array($raw)
+        && (string)vl_pick($raw, ['id', 'cve_id', 'cveMetadata.cveId', 'vulnId'], '') !== '';
+    $record = $hasRecord ? vl_normalize($raw, $cve_id) : null;
+    if (!is_array($record) && str_starts_with($cve_id, 'CVE-')) {
+        try {
+            $record = vl_nvd_cve_fallback($cve_id);
+        } catch (Throwable $e) {
+            $record = null;
+        }
+    }
+    if (!is_array($record)) {
+        $record = [
+            'id'         => $cve_id,
+            'title'      => '',
+            'summary'    => 'No local or upstream record available.',
+            'cvss'       => 0.0,
+            'vector'     => '',
+            'severity'   => 'Unknown',
+            'cwe'        => [],
+            'cwe_list'   => [],
+            'capec'      => [],
+            'cpes'       => [],
+            'references' => [],
+            'sources'    => [],
+            'aliases'    => [],
+            'published'  => '',
+            'modified'   => '',
+            'exploited'  => false,
+            'not_found'  => true,
+        ];
+    } else {
+        $record['not_found'] = false;
+    }
 
     // EPSS (FIRST.org) — authoritative exploit-likelihood signal.
     $epss = query_epss([$cve_id])[$cve_id] ?? null;

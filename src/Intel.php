@@ -107,9 +107,10 @@ function normalize_product(string $product): string {
 }
 
 function query_nvd(string $keyword, int $limit = 30): array {
-    if (!NVD_API_KEY || strlen(trim($keyword)) < 2) return [];
+    // NVD API 2.0 is public; an API key is optional and only raises rate limits.
+    if (strlen(trim($keyword)) < 2) return [];
 
-    $headers = ['apiKey: ' . NVD_API_KEY];
+    $headers = NVD_API_KEY !== '' ? ['apiKey: ' . NVD_API_KEY] : [];
     $results = [];
     $seen    = [];
 
@@ -180,11 +181,12 @@ function query_nvd(string $keyword, int $limit = 30): array {
  */
 function query_nvd_cpe(string $cpe, int $limit = 50): array {
     $cpe = trim($cpe);
-    if (!NVD_API_KEY || !preg_match('/^cpe:2\.3:[aho*]:/i', $cpe)) return [];
+    if (!preg_match('/^cpe:2\.3:[aho*]:/i', $cpe)) return [];
 
     $url = NVD_API_BASE . '?virtualMatchString=' . rawurlencode($cpe)
         . '&resultsPerPage=' . max(1, min(100, $limit));
-    $res = safe_curl($url, ['apiKey: ' . NVD_API_KEY], null, 18);
+    $headers = NVD_API_KEY !== '' ? ['apiKey: ' . NVD_API_KEY] : [];
+    $res = safe_curl($url, $headers, null, 18);
     if (!is_array($res) || empty($res['vulnerabilities'])) return [];
 
     $results = [];
@@ -229,36 +231,28 @@ function query_circl(string $keyword, int $limit = 20): array {
     $keyword = trim($keyword);
     if (strlen($keyword) < 2) return [];
 
-    // CIRCL search endpoint
-    $url = CIRCL_API_BASE . 'search/' . urlencode($keyword);
-    $res = safe_curl($url, [], null, 15);
-
-    $results = [];
-    $seen    = [];
-
-    if (!is_array($res)) return [];
-
-    // CIRCL can return array directly or nested
-    $items = isset($res[0]) ? $res : ($res['results'] ?? []);
-
-    foreach (array_slice($items, 0, $limit) as $cve) {
-        $id = $cve['id'] ?? ($cve['cve_id'] ?? '');
-        if (!$id || isset($seen[$id])) continue;
-        $seen[$id] = true;
-
-        $score = (float)($cve['cvss'] ?? $cve['cvss_score'] ?? 0);
-        $results[] = [
-            'id'        => $id,
-            'cvss'      => $score,
-            'severity'  => classify_severity($score),
-            'summary'   => $cve['summary'] ?? $cve['description'] ?? 'No summary.',
-            'source'    => 'CIRCL',
-            'vector'    => $cve['cvss-vector'] ?? '',
-            'cwe'       => $cve['cwe'] ?? '',
-            'published' => substr($cve['Published'] ?? $cve['published'] ?? '', 0, 10),
-        ];
+    // The legacy cve.circl.lu keyword search endpoint is retired (HTTP 404).
+    // For explicit CVE lookups route through Vulnerability-Lookup (CIRCL VL);
+    // free-text keyword search is served by NVD in query_nvd().
+    if (!preg_match('/^(?:CVE|GHSA|GCVE)-[A-Z0-9-]+$/i', $keyword)) {
+        return [];
     }
-    return $results;
+    if (function_exists('vl_lookup_cve')) {
+        $rec = vl_lookup_cve($keyword);
+        if (is_array($rec) && empty($rec['not_found']) && !empty($rec['id'])) {
+            return [[
+                'id'        => (string)$rec['id'],
+                'cvss'      => (float)($rec['cvss'] ?? 0),
+                'severity'  => (string)($rec['severity'] ?? 'Unknown'),
+                'summary'   => (string)($rec['summary'] ?? 'No summary.'),
+                'source'    => 'Vulnerability-Lookup',
+                'vector'    => (string)($rec['vector'] ?? ''),
+                'cwe'       => is_array($rec['cwe'] ?? null) ? implode(', ', $rec['cwe']) : (string)($rec['cwe'] ?? ''),
+                'published' => (string)($rec['published'] ?? ''),
+            ]];
+        }
+    }
+    return [];
 }
 
 

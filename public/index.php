@@ -528,7 +528,8 @@ select.mi-inp option{background:#0a1220;color:var(--t1)}
 .opt-sep{width:1px;height:20px;background:var(--border2)}
 @media(max-width:768px){.mi-grid{grid-template-columns:1fr}.hz-top{grid-template-columns:1fr}.hz-agg{gap:14px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}}
-@media(max-width:768px){.alert-row{grid-template-columns:66px 1fr}.alert-row .sev-bar{min-width:60px}.scan-opts{gap:8px}.seg{width:100%;justify-content:space-between}.seg-btn{flex:1;padding:7px 6px;font-size:9px}.intel-head{padding:12px 14px 0}.intel-results{padding:10px 12px}.exp-drop{right:auto;left:0}}
+@media(max-width:768px){.alert-row{grid-template-columns:66px 1fr}.alert-row>div:last-child{grid-column:1/-1;text-align:left!important}.alert-row .sev-bar{min-width:60px}.scan-opts{gap:8px}.opt-sep{display:none}.seg{width:100%;justify-content:space-between}.seg-btn{flex:1;padding:7px 6px;font-size:9px}.intel-head{padding:12px 14px 0}.intel-inp{min-width:0}.intel-btn{width:100%;justify-content:center;min-height:40px}.intel-results{padding:10px 12px}.exp-drop{right:auto;left:0}.auth-row{flex-direction:column;align-items:stretch}.auth-lbl{white-space:normal}.panel>div[style*="overflow-y:auto"]{overflow-x:auto;overflow-y:auto}.wl-table-wrap{overflow-x:auto}.vs-table th,.vs-table td{padding:7px 9px}.vs-table td,.vs-table th{word-break:break-word}.hist-row{flex-wrap:wrap;gap:8px}}
+@media(max-width:520px){.tb-bread{display:none}#topbar{padding:0 12px}.scan-opts select.opt-sel{width:100%}.intel-results{max-height:none}}
 </style>
 </head>
 <body>
@@ -582,10 +583,14 @@ select.mi-inp option{background:#0a1220;color:var(--t1)}
   <div class="sb-apis">
     <div class="sb-api-lbl">API Source Status</div>
     <?php
-$_alist  = ['nvd' => 'NVD v2', 'shodan' => 'Shodan', 'censys' => 'Censys v2', 'vulnlookup' => 'CIRCL VL', 'opencve' => 'OpenCVE'];
+$_alist  = ['nvd' => 'NVD v2', 'vulnlookup' => 'CIRCL VL', 'epss' => 'EPSS', 'kev' => 'CISA KEV', 'opencve' => 'OpenCVE', 'shodan' => 'Shodan', 'censys' => 'Censys v2'];
 $_astatus = get_api_status();
 foreach ($_alist as $_ak => $_al):
-    $_aok = $_astatus[$_ak] === 'configured';
+    $_av  = strtolower((string)($_astatus[$_ak] ?? 'missing'));
+    $_aok = in_array($_av, ['configured', 'enabled', 'public api'], true)
+        || str_starts_with($_av, 'configured')
+        || str_starts_with($_av, 'enabled')
+        || str_starts_with($_av, 'public api');
 ?>
 <div class="sb-api-row">
   <div class="sb-api-name"><span class="dot <?php echo $_aok ? 'dot-on' : 'dot-off'; ?>"></span><?php echo $_al; ?></div>
@@ -628,14 +633,7 @@ foreach ($_alist as $_ak => $_al):
           <select id="scanMode" class="scan-mode" aria-label="Scan mode">
             <option value="deep" selected>Deep Scan (Full Assessment)</option>
             <option value="nmap">Nmap &mdash; Port &amp; Service Scan (NSE)</option>
-            <option value="full">Pipeline (M1&ndash;M4 + CVE)</option>
             <option value="scan">CVE Intelligence (service scan)</option>
-            <option value="spider">Spider / Crawler</option>
-            <option value="passive">Passive Scan</option>
-            <option value="active">Active Scan</option>
-            <option value="recon">M1 &mdash; Recon</option>
-            <option value="fuzz">M2 &mdash; Dir Fuzzer</option>
-            <option value="payloads">M3 &mdash; Payloads</option>
           </select>
           <button type="submit" id="btn"><i class="fas fa-shield-virus"></i>Launch Assessment</button>
         </div>
@@ -646,7 +644,7 @@ foreach ($_alist as $_ak => $_al):
             <button type="button" class="seg-btn active" data-profile="balanced">Balanced</button>
             <button type="button" class="seg-btn" data-profile="deep">Deep</button>
           </div>
-          <label class="chk"><input type="checkbox" id="safeMode" checked>Safe mode (no time-based checks)</label>
+          <label class="chk"><input type="checkbox" id="safeMode">Safe mode (no time-based checks)</label>
           <label class="chk"><input type="checkbox" id="skipFuzz">Skip directory fuzzing</label>
           <span class="opt-sep"></span>
           <select id="scanCtx" class="opt-sel" aria-label="Auth context"><option value="">Context: none</option></select>
@@ -1052,6 +1050,7 @@ const SIGHT_KINDS=[['seen','Seen','seen'],['exploited','Exploited','exploited'],
 function vsPanel(id){document.getElementById(id).style.display='block'}
 function toIntel(){closeSB();const p=document.getElementById('intelPanel');if(p){p.scrollIntoView({behavior:'smooth',block:'center'});document.getElementById('intelQ').focus()}}
 function toHistory(){closeSB();const p=document.getElementById('historyPanel');p.style.display='block';loadHistory();p.scrollIntoView({behavior:'smooth',block:'center'})}
+function openHazard(){closeSB();const p=document.getElementById('hazardPanel');if(p){p.style.display='block';p.scrollIntoView({behavior:'smooth',block:'start'})}}
 function toResults(){closeSB();const e=document.getElementById('results');if(e&&e.style.display!=='none'){setTimeout(()=>e.scrollIntoView({behavior:'smooth'}),260)}else{noScanYet()}}
 function toAttackProb(){closeSB();const e=document.getElementById('attackProbPanel');if(e&&e.style.display!=='none'){setTimeout(()=>e.scrollIntoView({behavior:'smooth'}),260)}else{noScanYet()}}
 function toInfra(){closeSB();const e=document.getElementById('infra-section');const r=document.getElementById('results');if(e&&r&&r.style.display!=='none'){setTimeout(()=>e.scrollIntoView({behavior:'smooth'}),260)}else{noScanYet()}}
@@ -1106,11 +1105,20 @@ function _vsReset(){
 }
 function toggleExport(ev){if(ev)ev.stopPropagation();document.getElementById('expDrop').classList.toggle('open')}
 document.addEventListener('click',()=>document.getElementById('expDrop')?.classList.remove('open'));
-document.getElementById('scanMode').addEventListener('change',function(){
-  const deep=this.value==='deep';
-  document.getElementById('deepOpts').style.display=deep?'flex':'none';
-});
-if(document.getElementById('scanMode').value!=='deep')document.getElementById('deepOpts').style.display='none';
+function syncScanOpts(){
+  const mode=document.getElementById('scanMode').value;
+  const show=mode==='deep'||mode==='nmap';
+  const deepOnly=mode==='deep';
+  document.getElementById('deepOpts').style.display=show?'flex':'none';
+  const sf=document.getElementById('skipFuzz')?.closest('label');
+  if(sf)sf.style.display=deepOnly?'':'none';
+  document.getElementById('scanCtx').style.display=deepOnly?'':'none';
+  document.getElementById('scanPolicy').style.display=deepOnly?'':'none';
+  const sep=document.querySelector('#deepOpts .opt-sep');
+  if(sep)sep.style.display=deepOnly?'':'none';
+}
+document.getElementById('scanMode').addEventListener('change',syncScanOpts);
+syncScanOpts();
 document.querySelectorAll('#profileSeg .seg-btn').forEach(b=>b.addEventListener('click',()=>{
   document.querySelectorAll('#profileSeg .seg-btn').forEach(x=>x.classList.remove('active'));
   b.classList.add('active');_profile=b.dataset.profile;
@@ -1180,8 +1188,8 @@ function renderNmap(nmap, findings){
   document.getElementById('nmapPanel').classList.add('show');
 }
 function renderFuzz(fz){
-  const hits=fz.hits||[];
-  document.getElementById('fuzzRows').innerHTML=hits.length?hits.map(h=>`<tr><td>${_vsPill(h.status)}</td><td>${h.path}</td><td>${h.length}</td><td>${h.server_header||'&mdash;'}</td></tr>`).join(''):'<tr><td colspan="4" class="rc-dim">No interesting paths found.</td></tr>';
+  const hits=Array.isArray(fz?.hits)?fz.hits:[];
+  document.getElementById('fuzzRows').innerHTML=hits.length?hits.map(h=>`<tr><td>${_vsPill(h.status)}</td><td>${esc(h.path)}</td><td>${esc(h.length)}</td><td>${esc(h.server_header||'—')}</td></tr>`).join(''):'<tr><td colspan="4" class="rc-dim">No interesting paths found.</td></tr>';
   document.getElementById('fuzzMeta').textContent=`${hits.length} hits / ${fz.paths_tested||0} probed · ${fz.base_url||''}`;
   document.getElementById('fuzzPanel').classList.add('show');
 }
@@ -1219,9 +1227,16 @@ function renderDashboardShell(resp){
   if(_all.length)renderAttackProbPanel(_all);
   document.getElementById('pg').scrollIntoView({behavior:'smooth',block:'start'});
 }
+function apiStatusOk(v){
+  const s=String(v??'').toLowerCase();
+  return s==='configured'||s==='enabled'||s==='public api'||s.startsWith('configured')||s.startsWith('enabled')||s.startsWith('public api');
+}
 function renderApiStatus(as){
-  const lbl={nvd:'NVD v2',shodan:'Shodan',censys:'Censys v2',opencve:'OpenCVE',vulnlookup:'VulnLookup',epss:'EPSS',kev:'CISA KEV'};
-  const html=Object.entries(as).map(([k,v])=>{const ok=v==='configured'||v==='enabled'||v==='public API'||String(v).startsWith('configured');return '<div class="sb-api-row"><div class="sb-api-name"><span class="dot '+(ok?'dot-on':'dot-off')+'"></span>'+esc(lbl[k]||k.toUpperCase())+'</div><span class="api-badge '+(ok?'on':'off')+'">'+(ok?'Active':'Offline')+'</span></div>'}).join('');
+  if(!as||typeof as!=='object')return;
+  const lbl={nvd:'NVD v2',vulnlookup:'VulnLookup',epss:'EPSS',kev:'CISA KEV',opencve:'OpenCVE',shodan:'Shodan',censys:'Censys v2'};
+  const order=['nvd','vulnlookup','epss','kev','opencve','shodan','censys'];
+  const keys=[...order.filter(k=>k in as),...Object.keys(as).filter(k=>!order.includes(k))];
+  const html=keys.map(k=>{const v=as[k];const ok=apiStatusOk(v);return '<div class="sb-api-row"><div class="sb-api-name"><span class="dot '+(ok?'dot-on':'dot-off')+'"></span>'+esc(lbl[k]||k.toUpperCase())+'</div><span class="api-badge '+(ok?'on':'off')+'">'+(ok?'Active':'Offline')+'</span></div>'}).join('');
   document.getElementById('apiStatusDisplay').innerHTML=html;
 }
 document.getElementById('scanForm').onsubmit=async(e)=>{
@@ -1235,20 +1250,17 @@ document.getElementById('scanForm').onsubmit=async(e)=>{
   _vsReset();
   const fd=new FormData();fd.append('target',t);
   const ck=document.getElementById('authCookie').value.trim();if(ck)fd.append('cookie',ck);
+  const safe=document.getElementById('safeMode').checked?'1':'0';
+  fd.append('safe',safe);
   if(mode==='deep'){
     fd.append('profile',_profile);
-    fd.append('safe',document.getElementById('safeMode').checked?'1':'0');
     if(document.getElementById('skipFuzz').checked)fd.append('skip_fuzz','1');
     const cx=document.getElementById('scanCtx').value;if(cx)fd.append('context_id',cx);
     const pl=document.getElementById('scanPolicy').value;if(pl&&pl!=='default')fd.append('policy',pl);
   }
   if(mode==='nmap'){
-    fd.append('profile',_profile==='quick'?'fast':'service');
+    fd.append('profile',_profile==='quick'?'fast':(_profile==='deep'?'vuln':'service'));
     fd.append('nse','1');
-    if(document.getElementById('safeMode').checked)fd.append('safe','1');
-  }
-  if(mode==='passive'||mode==='active'){
-    fd.append('safe',document.getElementById('safeMode').checked?'1':'0');
   }
   try{
     const controller = new AbortController();
@@ -1315,8 +1327,8 @@ function renderDashboard(resp){
   ctr(document.getElementById('portsCountVal'),s.open_ports_count);
   document.getElementById('portsCount').innerText=s.open_ports_count+' Open Services';
   document.getElementById('portsCount2').innerText=s.open_ports_count+' Assets';
-  if(as)document.getElementById('apiStatusDisplay').innerHTML=Object.entries(as).map(([k,v])=>{const ok=v==='configured';const lbl={'nvd':'NVD v2','shodan':'Shodan','censys':'Censys v2','opencve':'OpenCVE'};return `<div class="sb-api-row"><div class="sb-api-name"><span class="dot ${ok?'dot-on':'dot-off'}"></span>${lbl[k]||k.toUpperCase()}</div><span class="api-badge ${ok?'on':'off'}">${ok?'Active':'Offline'}</span></div>`}).join('');
-  renderSevBars(sd,s.total_findings);renderPorts(di.ports||[]);_all=f;_filtered=f;_curSev='all';
+  if(as)renderApiStatus(as);
+  renderSevBars(sd||{},s.total_findings||0);renderPorts((di||{}).ports||[]);_all=f||[];_filtered=_all;_curSev='all';
   document.getElementById('sifSearch').value='';
   document.getElementById('sifSort').value='severity';
   initSearchSort();
@@ -1752,6 +1764,7 @@ function renderSpider(sp){
   document.getElementById('spiderPanel').classList.add('show');
 }
 function renderPassive(alerts){
+  alerts=Array.isArray(alerts)?alerts:[];
   const el=document.getElementById('passiveAlerts');
   document.getElementById('passiveMeta').textContent=alerts.length+' alert'+(alerts.length!==1?'s':'');
   el.innerHTML=alerts.length?alerts.map(a=>{
@@ -1766,9 +1779,10 @@ function renderPassive(alerts){
   document.getElementById('passivePanel').classList.add('show');
 }
 function renderActive(alerts){
+  alerts=Array.isArray(alerts)?alerts:[];
   const el=document.getElementById('activeAlerts');
   document.getElementById('activeMeta').textContent=alerts.length+' confirmation'+(alerts.length!==1?'s':'');
-  el.innerHTML=alerts.length?alerts.map(a=>'<div class="alert-row"><div><span class="sev-bar '+esc(a.severity)+'">'+esc(a.severity)+'</span></div><div>'
+  el.innerHTML=alerts.length?alerts.map(a=>'<div class="alert-row"><div><span class="sev-bar '+esc(a.severity||'Info')+'">'+esc(a.severity||'Info')+'</span></div><div>'
     +'<div class="alert-name">'+esc(a.name||'Finding')+(a.confidence?' <span class="conf-chip '+String(a.confidence).toLowerCase()+'">'+esc(a.confidence)+'</span>':'')+'</div>'
     +'<div class="alert-ev">'+esc(a.evidence||'')+'</div>'
     +'<div class="alert-meta">'+(a.cwe?'<span class="cwe-chip">'+esc(a.cwe)+'</span>':'')+(a.param?'<span class="rule-chip">param: '+esc(a.param)+'</span>':'')+(a.payload?'<span class="rule-chip">payload: '+esc(String(a.payload).substring(0,34))+'</span>':'')+'</div>'
@@ -1798,16 +1812,18 @@ async function intelLookup(){
     if(!j.success){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>'+esc(j.message||'Lookup failed')+'</div>';return}
     const results=j.results||[];
     if(!results.length){box.innerHTML='<div class="empty-s"><i class="fas fa-database"></i>No records found.<div class="empty-hint">Try a CVE ID, a vendor:product pair, or a shorter keyword.</div></div>';return}
-    box.innerHTML=results.map(x=>{
+    box.innerHTML=results.filter(x=>x&&typeof x==='object').map(x=>{
       const id=esc(x.id||'');
       const cveLink=/^CVE-/.test(x.id||'')?'<a href="https://nvd.nist.gov/vuln/detail/'+id+'" target="_blank" rel="noopener noreferrer">'+id+'</a>':id;
-      const notes=(x.risk_notes||[]).map(n=>'<div class="alert-ev" style="color:#fbbf24;margin-top:4px"><i class="fas fa-triangle-exclamation" style="margin-right:5px"></i>'+esc(n)+'</div>').join('');
-      const cwe=(x.cwe_details||[]).map(c=>'<span class="cwe-chip" title="'+esc(c.description||'')+'">'+esc(c.id)+' '+esc(c.name)+'</span>').join(' ')||(x.cwe?'<span class="cwe-chip">'+esc(Array.isArray(x.cwe)?x.cwe.join(', '):x.cwe)+'</span>':'');
-      const refs=(x.references||[]).slice(0,3).map(u=>'<a class="ref-link" style="font-size:8px" href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">reference <i class="fas fa-arrow-up-right-from-square"></i></a>').join('');
-      return '<div class="intel-card"><div class="intel-top"><span class="intel-id">'+cveLink+'</span>'+ratingChip(x.severity)+(x.cvss?'<span class="cvss-chip">CVSS '+(parseFloat(x.cvss)||0).toFixed(1)+'</span>':'')+(x.is_kev?'<span class="kev-chip"><i class="fas fa-triangle-exclamation"></i>KEV</span>':'')+(x.epss_score!=null?'<span class="rule-chip">EPSS '+(x.epss_score*100).toFixed(1)+'%</span>':'')+(x.published?'<span class="date-chip">'+esc(x.published)+'</span>':'')+'</div>'
+      const arr=v=>Array.isArray(v)?v:(v==null?[]:[v]);
+      const notes=arr(x.risk_notes).map(n=>'<div class="alert-ev" style="color:#fbbf24;margin-top:4px"><i class="fas fa-triangle-exclamation" style="margin-right:5px"></i>'+esc(n)+'</div>').join('');
+      const cwe=arr(x.cwe_details).map(c=>'<span class="cwe-chip" title="'+esc(c?.description||'')+'">'+esc(c?.id||'')+' '+esc(c?.name||'')+'</span>').join(' ')||(arr(x.cwe).length?'<span class="cwe-chip">'+esc(arr(x.cwe).join(', '))+'</span>':'');
+      const refs=arr(x.references).slice(0,3).map(u=>'<a class="ref-link" style="font-size:8px" href="'+esc(typeof u==='string'?u:(u?.url||'#'))+'" target="_blank" rel="noopener noreferrer">reference <i class="fas fa-arrow-up-right-from-square"></i></a>').join('');
+      const srcs=arr(x.sources).map(s=>typeof s==='string'?s:(s?.name||'')).filter(Boolean);
+      return '<div class="intel-card"><div class="intel-top"><span class="intel-id">'+cveLink+'</span>'+ratingChip(x.severity)+(x.cvss?'<span class="cvss-chip">CVSS '+(parseFloat(x.cvss)||0).toFixed(1)+'</span>':'')+(x.is_kev?'<span class="kev-chip"><i class="fas fa-triangle-exclamation"></i>KEV</span>':'')+(x.epss_score!=null?'<span class="rule-chip">EPSS '+((parseFloat(x.epss_score)||0)*100).toFixed(1)+'%</span>':'')+(x.published?'<span class="date-chip">'+esc(x.published)+'</span>':'')+'</div>'
         +'<div class="intel-sum">'+esc(x.summary||x.title||'No description.')+'</div>'
         +notes
-        +'<div class="intel-tags">'+(cwe||'')+((x.sources||[]).length?'<span class="rule-chip">sources: '+esc(x.sources.join(', '))+'</span>':'')+'</div>'
+        +'<div class="intel-tags">'+(cwe||'')+(srcs.length?'<span class="rule-chip">sources: '+esc(srcs.join(', '))+'</span>':'')+'</div>'
         +((refs)?'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'+refs+'</div>':'')+'</div>';
     }).join('');
   }catch(e){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'}

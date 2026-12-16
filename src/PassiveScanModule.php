@@ -542,6 +542,11 @@ function vs_passive_scan(array $spider, array $ctx = []): array
     foreach (($ctx['fuzz']['hits'] ?? []) as $hit) {
         $path = ltrim((string)($hit['path'] ?? ''), '/');
         $status = (int)($hit['status'] ?? 0);
+        // Exposure findings require confirmed downloadable content, never a
+        // redirect, WAF challenge or soft-404 shell.
+        if ($status !== 200 && $status !== 206) {
+            continue;
+        }
         $match = null;
         foreach ($criticalPaths as $needle => $meta) {
             if (strcasecmp($path, $needle) === 0 || str_ends_with(strtolower($path), '/' . strtolower($needle))) {
@@ -550,23 +555,24 @@ function vs_passive_scan(array $spider, array $ctx = []): array
             }
         }
         if ($match === null) {
-            if (preg_match('/\.(?:sql|bak|old|zip|tar\.gz|7z|rar|env|ini|log)$/i', $path) && $status === 200) {
+            if (preg_match('/\.(?:sql|bak|old|zip|tar\.gz|7z|rar|env|ini|log)$/i', $path)) {
                 $match = ['Sensitive File Exposure', 'High', 'CWE-538', 'A backup or configuration artifact is directly downloadable.'];
-            } elseif ($status === 401 || $status === 403) {
-                continue;
             } else {
                 continue;
             }
+        }
+        if (array_key_exists('sensitive_verified', $hit) && $hit['sensitive_verified'] !== true) {
+            continue;
         }
         [$name, $risk, $cwe, $why] = $match;
         $emit(vs_alert([
             'rule'     => 'exposed-path-' . $path,
             'name'     => $name,
             'risk'     => $risk,
-            'confidence' => $status === 200 ? 'High' : 'Medium',
+            'confidence' => 'High',
             'cwe'      => $cwe,
             'summary'  => $why,
-            'evidence' => 'HTTP ' . $status . ' for /' . $path . ' (' . (int)($hit['length'] ?? 0) . ' bytes)',
+            'evidence' => 'HTTP ' . $status . ' for /' . $path . ' (' . (int)($hit['length'] ?? 0) . ' bytes, content signature verified)',
             'solution' => 'Remove the file from the webroot, block direct access and rotate any exposed secrets.',
             'reference'=> 'https://owasp.org/www-project-top-ten/2017/A6_2017-Security_Misconfiguration',
             'url'      => rtrim($base, '/') . '/' . $path,

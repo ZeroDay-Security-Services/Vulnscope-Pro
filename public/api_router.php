@@ -58,7 +58,9 @@ if (isset($_GET['action'])) {
             $safe = ($_POST['safe'] ?? '0') === '1';
             $scripts = vs_nmap_sanitize_scripts((string)($_POST['scripts'] ?? ''));
             if ($nse && $scripts === '' && $profile !== 'fast') {
-                $scripts = ($profile === 'vuln' && !$safe) ? 'vuln' : vs_nmap_safe_scripts();
+                // Safe mode restricts NSE to the read-only allowlist; default
+                // (non-safe) scans use the full Nmap "vuln" category.
+                $scripts = $safe ? vs_nmap_safe_scripts() : 'vuln';
             }
 
             $scan = vs_nmap_scan($host, [
@@ -134,13 +136,11 @@ if (isset($_GET['action'])) {
             $safe = ($_POST['safe'] ?? '0') === '1';
             $nse = ($_POST['nse'] ?? '1') !== '0';
             $requestedScripts = vs_nmap_sanitize_scripts((string)($_POST['scripts'] ?? ''));
-            if ($nse && $requestedScripts === '' && !$safe && $profile === 'vuln') {
-                $requestedScripts = 'vuln'; // let vs_nmap_scan apply the full category
-            }
+            $defaultScripts  = $safe ? vs_nmap_safe_scripts() : ($profile === 'fast' ? vs_nmap_safe_scripts() : 'vuln');
             $nmapOpts = [
                 'profile'    => $profile,
                 'ports'      => (string)($_POST['ports'] ?? ''),
-                'scripts'    => $requestedScripts ?: ($nse ? vs_nmap_safe_scripts() : ''),
+                'scripts'    => $requestedScripts ?: ($nse ? $defaultScripts : ''),
                 'no_scripts' => !$nse,
                 'safe'       => $safe,
                 'os'         => ($_POST['os'] ?? '0') === '1',
@@ -331,11 +331,13 @@ if (isset($_GET['action'])) {
             $host = $validation['host']; $ip = $validation['ip'];
             $cookie = vs_sanitize_cookie(trim((string)($_POST['cookie'] ?? '')));
 
+            $safe = ($_POST['safe'] ?? '0') === '1';
+
             // ---- MODULE 1: recon (real Nmap engine + NSE checks) ----
             $module1 = vs_module1_recon($host, $ip, [
-                'profile'  => 'service',
-                'scripts'  => vs_nmap_safe_scripts(),
-                'safe'     => true,
+                'profile'  => $safe ? 'service' : 'vuln',
+                'scripts'  => $safe ? vs_nmap_safe_scripts() : 'vuln',
+                'safe'     => $safe,
                 'fallback' => true,
                 'timeout'  => 240,
             ]);
@@ -475,7 +477,8 @@ if (isset($_GET['action'])) {
             ];
             if (isset($_POST['max_pages']))    { $opts['max_pages'] = (int)$_POST['max_pages']; }
             if (isset($_POST['max_requests'])) { $opts['max_requests'] = (int)$_POST['max_requests']; }
-            if (isset($_POST['safe']))         { $opts['aggressive'] = $_POST['safe'] !== '1'; }
+            $opts['safe'] = ($_POST['safe'] ?? '0') === '1';
+            $opts['aggressive'] = !$opts['safe'];
             if (isset($_POST['skip_fuzz']))    { $opts['skip_fuzz'] = $_POST['skip_fuzz'] === '1'; }
             if (!empty($_POST['context_id']))  { $opts['context_id'] = trim((string)$_POST['context_id']); }
             if (!empty($_POST['policy']))      { $opts['policy'] = trim((string)$_POST['policy']); }

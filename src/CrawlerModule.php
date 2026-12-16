@@ -119,7 +119,7 @@ function vs_is_static_asset(string $url): bool
 
 function vs_is_unsafe_crawl_target(string $url): bool
 {
-    return (bool)preg_match('/(?:logout|log-out|signout|sign-out|delete|remove|destroy|unsubscribe|revoke|reset|terminate|shutdown)(?:[/?=&._-]|$)/i', $url);
+    return (bool)preg_match('~(?:logout|log-out|signout|sign-out|delete|remove|destroy|unsubscribe|revoke|reset|terminate|shutdown)(?:[/?=&._-]|$)~i', $url);
 }
 
 /** Extract links, forms, scripts, comments and the title from an HTML page. */

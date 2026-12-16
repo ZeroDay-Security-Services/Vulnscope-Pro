@@ -113,7 +113,16 @@ function vs_active_targets(array $spider, string $base, int $maxTargets = 30): a
         if (!$names) {
             return;
         }
-        $key = strtoupper($method) . ' ' . $url . ' ' . implode(',', $names);
+        // Treat parameterised variants of the same path/method as one target:
+        // the active engine replaces parameter values anyway, so scanning both
+        // /search.php and /search.php?q=x would only duplicate findings.
+        $parts = parse_url($url);
+        $canon = ($parts['scheme'] ?? 'http') . '://' . ($parts['host'] ?? '')
+            . (isset($parts['port']) ? ':' . $parts['port'] : '')
+            . ($parts['path'] ?? '/');
+        $nkey = $names;
+        sort($nkey);
+        $key = strtoupper($method) . ' ' . $canon . ' ' . implode(',', $nkey);
         if (isset($seen[$key])) {
             return;
         }
@@ -283,6 +292,27 @@ function vs_active_scan(array $spider, string $base, array $ctx = []): array
         }
     }
 
+    // Random-miss baseline so catch-all/WAF 200 response shells do not turn
+    // fixed-path exposure probes into false findings.
+    $missProbe = vs_active_http($root . 'vulnscope-miss-' . bin2hex(random_bytes(4)), 'GET', [], $cookie);
+    $requests++;
+    $normText = static function (string $s): string {
+        $s = strip_tags(substr($s, 0, 2048));
+        return strtolower(trim((string)preg_replace('/\s+/', ' ', $s)));
+    };
+    $isMissNoise = static function (array $res) use ($missProbe, $normText): bool {
+        if ($missProbe['code'] <= 0 || $res['code'] !== $missProbe['code']) {
+            return false;
+        }
+        if (abs(strlen((string)$res['body']) - strlen((string)$missProbe['body'])) <= 48) {
+            return true;
+        }
+        return $normText((string)$res['body']) === $normText((string)$missProbe['body']);
+    };
+    $looksHtml = static function (string $body): bool {
+        return (bool)preg_match('/^\s*(?:<!doctype|<html|<head|<body)/i', $body);
+    };
+
     /* ---------------- Backup / source artifact probing ------------------ */
     $backupChecked = 0;
     $pagePaths = [];
@@ -302,7 +332,10 @@ function vs_active_scan(array $spider, string $base, array $ctx = []): array
             $requests++;
             $tests++;
             $backupChecked++;
-            if ($res['code'] === 200 && strlen(trim($res['body'])) > 0) {
+            $backupBody = (string)$res['body'];
+            $looksLikeSource = !$looksHtml($backupBody)
+                && (str_contains($backupBody, '<?php') || str_contains($backupBody, '<?=') || strlen(trim($backupBody)) > 40);
+            if ($res['code'] === 200 && $looksLikeSource && !$isMissNoise($res) && strlen(trim($backupBody)) > 0) {
                 $emit([
                     'rule'     => 'backup-file',
                     'name'     => 'Backup or Source Artifact Exposed',
@@ -336,6 +369,16 @@ function vs_active_scan(array $spider, string $base, array $ctx = []): array
         ['/.well-known/security.txt', 'security.txt (informational)', 'Info', 'CWE-693'],
     ];
     $devTried = 0;
+    $devSignatures = [
+        '/elmah.axd'                  => '/elmah|error\s*log|exception/i',
+        '/actuator/env'               => '/propertySources|activeProfiles|systemProperties/i',
+        '/actuator/heapdump'          => '/^JAVA PROFILE|^\x1f\x8b/s',
+        '/trace.axd'                  => '/trace\.axd|application trace|request details/i',
+        '/debug/vars'                 => '/"memstats"|"cmdline"|"goroutines"/i',
+        '/.git/HEAD'                  => '/^(?:ref:|[0-9a-f]{40})/mi',
+        '/swagger.json'               => '/"swagger"\s*:|"openapi"\s*:/i',
+        '/.well-known/security.txt'   => '/^Contact\s*:/mi',
+    ];
     if ($groupOn('endpoints')) {
     foreach ($devEndpoints as [$ep, $epName, $epRisk, $epCwe]) {
         if (!$canRun() || $devTried >= 6) {
@@ -346,8 +389,11 @@ function vs_active_scan(array $spider, string $base, array $ctx = []): array
         $tests++;
         $devTried++;
         $isSecurityTxt = $epRisk === 'Info';
+        $expect = $devSignatures[$ep] ?? null;
         $hitBody = $res['code'] === 200 && strlen($res['body']) > 10
-            && !(stripos($res['body'], '<!DOCTYPE') !== false && stripos($res['body'], '404') !== false && strlen($res['body']) < 800);
+            && ($expect === null || preg_match($expect, (string)$res['body']))
+            && !($looksHtml((string)$res['body']) && stripos((string)$res['body'], '404') !== false && strlen((string)$res['body']) < 800)
+            && !$isMissNoise($res);
         if ($hitBody) {
             $emit([
                 'rule'     => 'endpoint-' . substr(md5($ep), 0, 6),
