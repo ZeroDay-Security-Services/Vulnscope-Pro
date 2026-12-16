@@ -61,6 +61,8 @@ ENV SCAN_TOKEN="SECURE_SCAN_TOKEN_2024" \
 # Application code must sit ONE LEVEL ABOVE the webroot, because every entry
 # point does require_once __DIR__ . '/../bootstrap.php'.
 COPY 000-default.conf /etc/apache2/sites-available/000-default.conf
+COPY docker-entrypoint.sh /usr/local/bin/vulnscope-entrypoint
+RUN chmod +x /usr/local/bin/vulnscope-entrypoint
 COPY public/ /var/www/html/public/
 COPY src/ /var/www/html/src/
 COPY bootstrap.php config.php schema.sql /var/www/html/
@@ -83,6 +85,7 @@ RUN chown -R www-data:www-data /var/www/html \
 EXPOSE 80
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -sf http://localhost/ -o /dev/null || exit 1
+    CMD curl -sf "http://localhost:${PORT:-80}/" -o /dev/null || exit 1
 
+ENTRYPOINT ["/usr/local/bin/vulnscope-entrypoint"]
 CMD ["apache2-foreground"]

@@ -329,9 +329,18 @@ Dockerfile               container build (docroot = public/)
 
 ## ☁️ Production deployment (Render)
 
-1. Connect the repository and create a **Web Service** (Docker auto-detected).
-2. Set `SCAN_TOKEN` (required) and any optional API keys.
-3. Render routes to port `80`; a `HEALTHCHECK` monitors the service.
+Render's native PHP environment does **not** include Nmap. Deploy as a **Docker** Web Service so the image installs Nmap and NSE scripts:
+
+1. Connect the repository and create a **Web Service** with **Runtime: Docker** and Dockerfile path `./Dockerfile`. For an existing service: **Settings → Build → Source → Edit → Runtime: Docker**.
+2. Set `SCAN_TOKEN` to a strong secret and set `ALLOW_INTERNAL_SCAN=false` for a public deployment. Optional API keys can be added as env vars; `NMAP_ENABLE=true` is the default and `NMAP_PATH` is not needed in Docker.
+3. The container entrypoint binds Apache to Render's `$PORT` (default `10000`), and the `HEALTHCHECK` monitors the service.
+4. Verify Nmap is active:
+   ```bash
+   curl -H "X-VulnScope-Token: $SCAN_TOKEN" \
+     https://YOUR-SERVICE.onrender.com/?action=nmap-status
+   ```
+   Expect `"available":true`, `"engine":"nmap"`, `"binary":"/usr/bin/nmap"`.
+5. Render's local filesystem is ephemeral. Attach a persistent disk mounted at `/var/www` if you want SQLite scan history/cache to survive deploys.
 
 ---
 
