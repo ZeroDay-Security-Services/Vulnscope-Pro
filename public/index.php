@@ -617,7 +617,7 @@ foreach ($_alist as $_ak => $_al):
           <h1>Attack Surface Assessment</h1>
           <p>Recon &middot; Spider &middot; Fuzzer &middot; Passive &amp; Active Rules &middot; NVD / VulnLookup / EPSS / KEV</p>
         </div>
-        <div class="eng-badge"><i class="fas fa-circle" style="font-size:7px;color:#22c55e;animation:dpulse 1.5s infinite"></i>Scan Core Active</div>
+        <div class="eng-badge" id="engineBadge"><i class="fas fa-circle" style="font-size:7px;color:#22c55e;animation:dpulse 1.5s infinite"></i><span>Scan Core Active</span></div>
       </div>
       <form id="scanForm">
         <div class="scan-row">
@@ -627,8 +627,9 @@ foreach ($_alist as $_ak => $_al):
           </div>
           <select id="scanMode" class="scan-mode" aria-label="Scan mode">
             <option value="deep" selected>Deep Scan (Full Assessment)</option>
+            <option value="nmap">Nmap &mdash; Port &amp; Service Scan (NSE)</option>
             <option value="full">Pipeline (M1&ndash;M4 + CVE)</option>
-            <option value="scan">CVE Intelligence (legacy)</option>
+            <option value="scan">CVE Intelligence (service scan)</option>
             <option value="spider">Spider / Crawler</option>
             <option value="passive">Passive Scan</option>
             <option value="active">Active Scan</option>
@@ -768,11 +769,29 @@ foreach ($_alist as $_ak => $_al):
       <div class="panel vs-panel" id="reconPanel" style="margin-bottom:0">
         <div class="panel-hdr">
           <div class="panel-title"><i class="fas fa-satellite"></i>Module 1 &mdash; Recon (DNS / NS / Ports / Banners / Whois)</div>
-          <span class="tb-pill" style="font-size:9px;font-family:var(--mono)">native sockets &mdash; no external binaries</span>
+          <span class="tb-pill" style="font-size:9px;font-family:var(--mono)">Nmap when installed &mdash; honest socket fallback</span>
         </div>
         <div class="recon-grid" id="reconGrid"></div>
         <div class="panel-hdr" style="border-top:1px solid var(--border)"><div class="panel-title" style="font-size:11px"><i class="fas fa-file-lines"></i>Raw Whois (IANA referral chain)</div></div>
         <pre class="whois-pre" id="whoisOut">No data.</pre>
+      </div>
+      <!-- NMAP ENGINE -->
+      <div class="panel vs-panel" id="nmapPanel" style="margin-bottom:0">
+        <div class="panel-hdr">
+          <div class="panel-title"><i class="fas fa-radar"></i>Nmap &mdash; Service Fingerprints &amp; NSE Vulnerability Checks</div>
+          <span id="nmapMeta" style="font-size:10px;font-family:var(--mono);color:var(--t3)"></span>
+        </div>
+        <div id="nmapStatus"></div>
+        <div class="panel-hdr" style="border-top:1px solid var(--border)"><div class="panel-title" style="font-size:10px"><i class="fas fa-network-wired"></i>Open Ports / Service Fingerprints</div></div>
+        <div style="max-height:360px;overflow-y:auto">
+          <table class="vs-table">
+            <thead><tr><th>Port</th><th>Service</th><th>Product / Version</th><th>CPE</th><th>NSE</th></tr></thead>
+            <tbody id="nmapPorts"><tr><td colspan="5" class="rc-dim">No data.</td></tr></tbody>
+          </table>
+        </div>
+        <div class="panel-hdr" style="border-top:1px solid var(--border)"><div class="panel-title" style="font-size:10px"><i class="fas fa-bug"></i>NSE Vulnerability Checks</div></div>
+        <div id="nmapFindings"><div class="empty-s" style="padding:20px"><span>No NSE findings.</span></div></div>
+        <div id="nmapNotes"></div>
       </div>
       <!-- MODULE 2: Fuzzer -->
       <div class="panel vs-panel" id="fuzzPanel" style="margin-bottom:0">
@@ -1059,13 +1078,18 @@ function stopLdr(){clearInterval(_lt)}
 function riskMeta(s){if(s>=80)return['Critical Risk','r-critical'];if(s>=60)return['High Risk','r-high'];if(s>=40)return['Medium Risk','r-medium'];if(s>=15)return['Low Risk','r-low'];return['Minimal Risk','r-info']}
 /* ---- Modular pipeline renderers (Modules 1-4) ---- */
 function _vsReset(){
-  for(const id of ['reconPanel','fuzzPanel','payloadPanel','spiderPanel','passivePanel','activePanel']){const el=document.getElementById(id);if(el)el.classList.remove('show')}
+  for(const id of ['reconPanel','nmapPanel','fuzzPanel','payloadPanel','spiderPanel','passivePanel','activePanel']){const el=document.getElementById(id);if(el)el.classList.remove('show')}
   document.getElementById('whoisOut').textContent='No data.';
   document.getElementById('fuzzRows').innerHTML='<tr><td colspan="4" class="rc-dim">No data.</td></tr>';
   document.getElementById('fuzzMeta').textContent='';
   document.getElementById('payloadMeta').textContent='';
   document.getElementById('payloadHits').innerHTML='<div class="empty-s" style="padding:20px"><span>No injection validations ran.</span></div>';
   document.getElementById('reconGrid').innerHTML='';
+  document.getElementById('nmapMeta').textContent='';
+  document.getElementById('nmapStatus').innerHTML='';
+  document.getElementById('nmapPorts').innerHTML='<tr><td colspan="5" class="rc-dim">No data.</td></tr>';
+  document.getElementById('nmapFindings').innerHTML='<div class="empty-s" style="padding:20px"><span>No NSE findings.</span></div>';
+  document.getElementById('nmapNotes').innerHTML='';
   document.getElementById('spiderStats').innerHTML='';
   document.getElementById('techWrap').innerHTML='';
   document.getElementById('urlList').innerHTML='';
@@ -1110,6 +1134,50 @@ function renderRecon(rc){
   if(w){out=Object.entries(w).map(([k,v])=>Array.isArray(v)?k.toUpperCase()+':\n  '+v.join('\n  '):k.toUpperCase()+': '+v).join('\n')}
   document.getElementById('whoisOut').textContent=out;
   document.getElementById('reconPanel').classList.add('show');
+}
+function renderNmap(nmap, findings){
+  if(!nmap)return;
+  const ports=nmap.ports||[];
+  const nse=(findings||[]).filter(f=>f.finding_type==='nse'||String(f.source||'').indexOf('Nmap NSE')>=0);
+  const meta=[];
+  meta.push(nmap.engine==='nmap'?'engine: nmap'+(nmap.version?' '+nmap.version:''):'engine: '+(nmap.engine||'unknown'));
+  if(nmap.profile)meta.push('profile: '+nmap.profile);
+  if(nmap.duration_ms!=null)meta.push((nmap.duration_ms/1000).toFixed(1)+'s');
+  if(nmap.runstats&&nmap.runstats.elapsed)meta.push('nmap elapsed '+nmap.runstats.elapsed+'s');
+  document.getElementById('nmapMeta').textContent=meta.join(' · ');
+
+  let status='';
+  if(nmap.available===false){
+    status+='<div class="empty-s" style="padding:14px 18px;text-align:left"><i class="fas fa-triangle-exclamation"></i> <b>Nmap is not available.</b> '+esc((nmap.errors||[])[0]||'Install nmap or set NMAP_PATH.')+'</div>';
+  }
+  const notes=[];
+  if(nmap.command&&nmap.command.length)notes.push('<div class="vh-ev"><b>Command:</b> '+esc(nmap.command.join(' '))+'</div>');
+  (nmap.errors||[]).forEach(e=>notes.push('<div class="vh-ev" style="color:var(--danger)"><b>Error:</b> '+esc(e)+'</div>'));
+  (nmap.warnings||[]).forEach(w=>notes.push('<div class="vh-ev" style="color:#eab308"><b>Warning:</b> '+esc(w)+'</div>'));
+  if(nmap.fallback)notes.push('<div class="vh-ev"><b>Note:</b> the socket fallback supplied or supplemented these results; product/version values only come from observed banners.</div>');
+  document.getElementById('nmapStatus').innerHTML=status;
+  document.getElementById('nmapNotes').innerHTML=notes.join('');
+
+  document.getElementById('nmapPorts').innerHTML=ports.length?ports.map(p=>{
+    const cpes=(p.cpe||p.cpes||[]);
+    return '<tr><td class="mono">'+esc(String(p.port))+'/'+esc(p.protocol||'tcp')+'</td>'
+      +'<td>'+esc(p.service||'unknown')+'<div class="vh-ev">'+esc(p.state||'open')+'</div></td>'
+      +'<td>'+esc([p.product,p.version,p.extrainfo].filter(Boolean).join(' ')||'—')+'</td>'
+      +'<td class="mono">'+esc(cpes.length?cpes.slice(0,2).join(' ')||'—':'—')+(cpes.length>2?' +'+(cpes.length-2):'')+'</td>'
+      +'<td>'+((p.scripts||[]).length)+'</td></tr>';
+  }).join(''):'<tr><td colspan="5" class="rc-dim">No open ports returned.</td></tr>';
+
+  document.getElementById('nmapFindings').innerHTML=nse.length?nse.map(f=>{
+    const sev=esc(f.severity||'Info');
+    return '<div class="vuln-hit"><div class="vh-h"><span class="vh-type">'+esc(f.id||'NSE')+'</span>'
+      +'<span class="st-pill st-200">'+sev+'</span>'
+      +(f.port?'<span class="st-pill st-403">:'+esc(f.port)+'</span>':'')
+      +(f.nse_script?'<span class="st-pill st-404">'+esc(f.nse_script)+'</span>':'')
+      +(f.is_kev?'<span class="st-pill st-err">KEV</span>':'')
+      +'</div><div class="vh-url">'+esc(f.summary||'')+'</div>'
+      +'<div class="vh-ev"><i class="fas fa-vial" style="margin-right:6px"></i>'+esc((f.evidence||'').slice(0,420))+'</div></div>';
+  }).join(''):'<div class="empty-s" style="padding:20px"><span>No NSE vulnerability checks confirmed an issue.</span></div>';
+  document.getElementById('nmapPanel').classList.add('show');
 }
 function renderFuzz(fz){
   const hits=fz.hits||[];
@@ -1174,6 +1242,11 @@ document.getElementById('scanForm').onsubmit=async(e)=>{
     const cx=document.getElementById('scanCtx').value;if(cx)fd.append('context_id',cx);
     const pl=document.getElementById('scanPolicy').value;if(pl&&pl!=='default')fd.append('policy',pl);
   }
+  if(mode==='nmap'){
+    fd.append('profile',_profile==='quick'?'fast':'service');
+    fd.append('nse','1');
+    if(document.getElementById('safeMode').checked)fd.append('safe','1');
+  }
   if(mode==='passive'||mode==='active'){
     fd.append('safe',document.getElementById('safeMode').checked?'1':'0');
   }
@@ -1204,6 +1277,12 @@ document.getElementById('scanForm').onsubmit=async(e)=>{
 };
 function renderScanResult(j,mode){
   if(mode==='scan'){renderDashboard(j);return}
+  if(mode==='nmap'){
+    renderDashboardShell(j);
+    renderNmap(j.scan||j.recon?.nmap,j.findings||[]);
+    applyFilters();
+    return;
+  }
   renderDashboardShell(j);
   const m=j.modules||{};
   const recon=m.recon||j.recon;
@@ -1213,6 +1292,7 @@ function renderScanResult(j,mode){
   const passive=m.passive||j.passive;
   const active=m.active||j.active;
   if(recon)renderRecon(recon);
+  if(recon&&recon.nmap)renderNmap(recon.nmap,j.findings||[]);
   if(fuzz)renderFuzz(fuzz);
   if(payloads)renderPayloads(payloads);
   if(spider)renderSpider(spider);
@@ -2174,6 +2254,20 @@ async function delPolicy(id){
 })();
 (async()=>{try{const j=await vsApi('contexts');refreshCtxSelect(j.contexts||[])}catch(e){/* sidebar still console-first */}})();
 (async()=>{try{const j=await vsApi('policies');refreshPolicySelect(j.policies||[])}catch(e){}})();
+(async()=>{
+  try{
+    const j=await vsApi('nmap-status'),n=j.nmap||{},b=document.getElementById('engineBadge');
+    if(!b)return;
+    const span=b.querySelector('span');
+    if(n.available){
+      if(span)span.textContent='Nmap '+(n.version||'ready')+' · '+(n.script_count||0)+' NSE scripts';
+      b.title='Real Nmap engine available'+(n.binary?' ('+n.binary+')':'');
+    }else{
+      if(span)span.textContent='Nmap unavailable · socket fallback';
+      b.title=n.install_hint||'Install Nmap to enable service/version detection and NSE checks.';
+    }
+  }catch(e){}
+})();
 </script>
 </body>
 </html>

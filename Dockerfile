@@ -5,31 +5,39 @@
 #   src/       recon / fuzz / payload / intel / scoring modules
 #   config.php, bootstrap.php, schema.sql — app bootstrap
 # Modules:
-#   Recon        — DNS / whois / port+banner scanner
+#   Recon        — DNS / whois / Nmap port+service+NSE scanner (socket fallback)
 #   Spider       — parallel crawler (links, forms, params, JS endpoints, tech)
 #   Fuzzer       — directory & sensitive-file brute force (curl_multi)
 #   Passive      — ZAP-style rules: headers, cookies, CORS, disclosure
 #   Active       — ZAP-style rules: SQLi, XSS, LFI, redirect, CRLF, SSTI, IDOR
-#   Intel        — NVD / Vulnerability-Lookup / EPSS / CISA KEV correlation
+#   Intel        — NVD CPE / Vulnerability-Lookup / EPSS / CISA KEV correlation
 #   Report       — JSON, SARIF 2.1.0 and standalone HTML exports
-# Legacy CVE engine still uses Nmap; the advanced pipeline does not.
+# Nmap is installed in the image and used by recon, the CVE scanner and the
+# deep-scan pipeline. The socket fallback exists for non-Docker deployments.
 # ============================================================
 FROM php:8.2-apache
 
 # ---- System dependencies -----------------------------------------
-# nmap                    : legacy CVE scan engine
+# nmap                    : real port/service detection + NSE vulnerability checks
+# libcap2-bin             : grants NET_RAW to nmap for unprivileged SYN scans
 # curl                    : CLI (used by the container healthcheck)
 # libcurl4-openssl-dev    : PHP curl ext — parallel engine for Modules 2 & 3
 # libsqlite3-dev          : PHP pdo_sqlite — scan history / cache store
 # iputils-ping, dnsutils  : recon fallback utilities
+#
+# Only NET_RAW is granted: NET_ADMIN is not in Docker's default capability
+# bounding set, and a file capability outside that set makes exec() fail with
+# EPERM. Nmap's service detection, SYN scan and OS detection need NET_RAW only.
 RUN apt-get update && apt-get install -y \
     nmap \
+    libcap2-bin \
     curl \
     libcurl4-openssl-dev \
     libsqlite3-dev \
     iputils-ping \
     dnsutils \
     && docker-php-ext-install pdo pdo_sqlite curl \
+    && setcap cap_net_raw+eip /usr/bin/nmap \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -45,6 +53,7 @@ RUN a2enmod rewrite deflate expires headers \
 # ALLOW_INTERNAL_SCAN  : allow RFC1918/loopback targets (lab use; true here)
 ENV SCAN_TOKEN="SECURE_SCAN_TOKEN_2024" \
     ALLOW_INTERNAL_SCAN=true \
+    NMAP_ENABLE=true \
     DB_PATH=/var/www/vulnscope_v2.sqlite \
     APACHE_DOCUMENT_ROOT=/var/www/html/public
 

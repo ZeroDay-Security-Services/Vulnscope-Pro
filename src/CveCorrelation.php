@@ -1,85 +1,74 @@
 <?php
 /**
  * VulnScope Pro — CVE correlation engine.
- * Turns open service fingerprints into CVE findings via intel feeds.
+ * Turns real service fingerprints into CVE findings via intel feeds.
+ *
+ * Correlation order matters for accuracy:
+ *   1. CPE 2.3 matches from Nmap service detection (version-accurate)
+ *   2. Keyword fallback only for detected product/version strings
+ *   3. Shodan / Censys enrichment when API keys are configured
+ *
+ * Inferred "port 80 is probably Apache" guesses are intentionally not fed
+ * into CVE lookup. An open port alone is never evidence of a product version.
  */
 declare(strict_types=1);
 
-
-
-
-function port_to_products(int $port): array {
-    $map = [
-        21    => ['ftp',              'vsftpd',                     ['vsftpd', 'ProFTPD', 'FileZilla Server']],
-        22    => ['ssh',              'OpenSSH',                    ['OpenSSH', 'Dropbear SSH']],
-        23    => ['telnet',           'telnet',                     ['telnet', 'telnetd']],
-        25    => ['smtp',             'Postfix',                    ['Postfix', 'Sendmail', 'Exim']],
-        53    => ['dns',              'BIND',                       ['ISC BIND', 'dnsmasq', 'PowerDNS']],
-        80    => ['http',             'Apache httpd',               ['Apache', 'Nginx', 'IIS', 'Lighttpd']],
-        110   => ['pop3',             'Dovecot',                    ['Dovecot', 'Courier', 'qmail']],
-        111   => ['rpcbind',          'rpcbind',                    ['rpcbind', 'portmap']],
-        135   => ['msrpc',            'Microsoft RPC',              ['Microsoft RPC', 'DCOM']],
-        139   => ['netbios',          'Samba',                      ['Samba', 'Windows SMB']],
-        143   => ['imap',             'Dovecot',                    ['Dovecot IMAP', 'Cyrus IMAP']],
-        443   => ['https',            'OpenSSL',                    ['Apache', 'Nginx', 'OpenSSL', 'IIS']],
-        445   => ['smb',              'Samba',                      ['Samba', 'Microsoft SMB', 'EternalBlue']],
-        465   => ['smtps',            'Postfix',                    ['Postfix', 'Exim SMTP']],
-        514   => ['syslog',           'rsyslog',                    ['rsyslog', 'syslog']],
-        587   => ['smtp',             'Postfix',                    ['Postfix submission', 'Exim']],
-        631   => ['ipp',              'CUPS',                       ['CUPS', 'IPP printer']],
-        993   => ['imaps',            'Dovecot',                    ['Dovecot IMAP', 'OpenSSL']],
-        995   => ['pop3s',            'Dovecot',                    ['Dovecot POP3', 'OpenSSL']],
-        1433  => ['mssql',            'Microsoft SQL Server',       ['Microsoft SQL Server', 'MSSQL']],
-        1521  => ['oracle',           'Oracle Database',            ['Oracle TNS', 'Oracle Database']],
-        2049  => ['nfs',              'NFS',                        ['NFS', 'rpc.nfsd']],
-        2375  => ['docker',           'Docker API',                 ['Docker', 'containerd']],
-        2376  => ['docker-tls',       'Docker API TLS',             ['Docker TLS', 'Docker daemon']],
-        3000  => ['http',             'Node.js',                    ['Node.js', 'Express.js', 'Grafana']],
-        3306  => ['mysql',            'MySQL',                      ['MySQL', 'MariaDB', 'Percona']],
-        3389  => ['rdp',              'Microsoft RDP',              ['Microsoft RDP', 'Windows Remote Desktop']],
-        4848  => ['glassfish',        'GlassFish',                  ['GlassFish', 'Payara']],
-        5432  => ['postgresql',       'PostgreSQL',                 ['PostgreSQL', 'pg_hba']],
-        5601  => ['kibana',           'Kibana',                     ['Kibana', 'Elasticsearch']],
-        5900  => ['vnc',              'RealVNC',                    ['VNC', 'LibVNCServer', 'TigerVNC']],
-        5985  => ['winrm',            'WinRM',                      ['WinRM', 'Windows WinRM', 'PowerShell remoting']],
-        6379  => ['redis',            'Redis',                      ['Redis', 'redis-server']],
-        6443  => ['kubernetes',       'Kubernetes API',             ['Kubernetes', 'k8s apiserver']],
-        7001  => ['weblogic',         'Oracle WebLogic',            ['WebLogic', 'Oracle WebLogic']],
-        8008  => ['http',             'HTTP alternative',           ['Apache', 'Nginx']],
-        8080  => ['http',             'Apache Tomcat',              ['Apache Tomcat', 'Jetty', 'JBoss']],
-        8081  => ['http',             'HTTP service',               ['Nginx', 'Squid proxy']],
-        8443  => ['https',            'Apache Tomcat TLS',          ['Apache Tomcat', 'JBoss', 'WildFly']],
-        8888  => ['http',             'Jupyter Notebook',           ['Jupyter', 'Python HTTP']],
-        9000  => ['http',             'PHP-FPM',                    ['PHP-FPM', 'SonarQube', 'Portainer']],
-        9090  => ['http',             'Prometheus',                 ['Prometheus', 'Cockpit']],
-        9200  => ['elasticsearch',    'Elasticsearch',              ['Elasticsearch', 'OpenSearch']],
-        9300  => ['elasticsearch',    'Elasticsearch cluster',      ['Elasticsearch']],
-        10250 => ['kubelet',          'Kubernetes Kubelet',         ['Kubernetes kubelet']],
-        11211 => ['memcached',        'Memcached',                  ['Memcached']],
-        15672 => ['rabbitmq',         'RabbitMQ Management',        ['RabbitMQ', 'AMQP']],
-        27017 => ['mongodb',          'MongoDB',                    ['MongoDB', 'mongodbserver']],
-        27018 => ['mongodb',          'MongoDB shard',              ['MongoDB']],
-        50070 => ['hadoop',           'Hadoop HDFS',                ['Hadoop', 'HDFS']],
+/** Convert a Vulnerability-Lookup record into a scanner finding. */
+function vs_finding_from_vl_record(array $rec, string $source, string $cpe = ''): array
+{
+    $cwe = $rec['cwe'] ?? ($rec['cwe_list'] ?? '');
+    if (is_array($cwe)) {
+        $cwe = implode(', ', array_unique(array_filter($cwe)));
+    }
+    $cvss = (float)($rec['cvss'] ?? 0);
+    return [
+        'id'               => (string)($rec['id'] ?? ''),
+        'cvss'             => $cvss,
+        'severity'         => $cvss > 0 ? classify_severity($cvss) : 'Unknown',
+        'summary'          => (string)($rec['summary'] ?? 'No description available.'),
+        'source'           => $source,
+        'vector'           => (string)($rec['vector'] ?? ''),
+        'cwe'              => $cwe,
+        'published'        => (string)($rec['published'] ?? ''),
+        'confidence'       => 'High',
+        'match_basis'      => 'cpe',
+        'matched_cpe'      => $cpe,
     ];
-    return $map[$port] ?? ['unknown', 'unknown', []];
 }
 
+/** Sort CPE hits by severity/CVSS and keep a bounded number. */
+function vs_top_cpe_hits(array $hits, int $limit = 20): array
+{
+    usort($hits, function ($a, $b) {
+        return (float)($b['cvss'] ?? 0) <=> (float)($a['cvss'] ?? 0);
+    });
+    return array_slice($hits, 0, max(1, $limit));
+}
 
 /**
- * CVE correlation core (shared with the legacy engine): turns an open-port
- * list into real CVE findings via NVD/CIRCL/OpenCVE keyword lookups + Shodan.
- * Returns [findings (flat), open_ports (enriched with Shodan/Censys intel)].
+ * CVE correlation core: turns real service fingerprints into CVE findings via
+ * CPE matching (primary) and product/version keyword search (fallback).
+ * Returns [findings (flat), open_ports (enriched), intel_meta].
  */
 function vs_correlate_cves(array $module1_ports, string $ip): array {
     $findings   = [];
     $open_ports = [];
+    $intel      = [
+        'cpe_lookups'    => 0,
+        'keyword_lookups'=> 0,
+        'shodan_intel'   => null,
+        'censys_used'    => false,
+    ];
+
     foreach ($module1_ports as $p) {
-        if (($p['state'] ?? '') !== 'open' && ($p['state'] ?? '') !== 'open|filtered') { continue; }
+        $state = strtolower((string)($p['state'] ?? 'open'));
+        if ($state !== 'open' && $state !== 'open|filtered') { continue; }
         $open_ports[] = $p;
     }
-    if (!$open_ports) { return [[], []]; }
+    if (!$open_ports) { return [[], [], $intel]; }
 
     $add_finding = function (array $hit, string $port_id, string $service_label) use (&$findings): void {
+        if (empty($hit['id'])) { return; }
         $hit['affected_service'] = $hit['affected_service'] ?? $service_label;
         $hit['port']             = $hit['port'] ?? $port_id;
         $id = $hit['id'];
@@ -92,55 +81,89 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
         }
     };
 
-    $all_kw_map = [];
+    $cpe_map = [];   // normalised CPE => contexts
+    $kw_map  = [];   // keyword => ['contexts' => [...], 'confidence' => ...]
     foreach ($open_ports as $p) {
         $port_id  = (string)($p['port'] ?? '');
         $svc_name = (string)($p['service'] ?? '');
-        $product  = (string)($p['product'] ?? '');
-        $version  = (string)($p['version'] ?? '');
-        $port_int = (int)$port_id;
+        $product  = trim((string)($p['product'] ?? ''));
+        $version  = trim((string)($p['version'] ?? ''));
+        $service_label = trim("$product $version") ?: ($svc_name !== '' ? $svc_name : "Port $port_id");
+        $context = ['port_id' => $port_id, 'service_label' => $service_label];
 
-        $inferred = [];
-        if (empty($product) || in_array(strtolower($svc_name), ['tcpwrapped', 'unknown', ''], true)) {
-            [$inf_svc, $inf_prod, $inf_kw] = port_to_products($port_int);
-            if ($inf_prod !== 'unknown') {
-                if (empty($product))  { $product  = $inf_prod; }
-                if (empty($svc_name)) { $svc_name = $inf_svc; }
-                $inferred = $inf_kw;
+        // ---- Primary: CPEs emitted by Nmap service detection.
+        $cpes = [];
+        foreach (['cpe', 'cpes', 'service_cpe'] as $key) {
+            if (!empty($p[$key])) {
+                foreach ((array)$p[$key] as $cpe) {
+                    if (is_string($cpe) && trim($cpe) !== '') { $cpes[] = trim($cpe); }
+                }
             }
         }
+        $has_versioned_cpe = false;
+        foreach (array_unique($cpes) as $cpe) {
+            $norm = vs_cpe_normalize($cpe);
+            if ($norm === '' || !preg_match('/^cpe:2\.3:a:/i', $norm)) { continue; }
+            if (!vs_cpe_has_version($norm)) { continue; }
+            $cpe_map[$norm][] = $context;
+            $has_versioned_cpe = true;
+        }
+        if ($has_versioned_cpe) {
+            continue; // CPE match is strictly better than keyword search.
+        }
 
-        $keywords = [];
-        if ($product && !in_array(strtolower($product), ['tcpwrapped', 'unknown'], true)) {
+        // ---- Fallback: only real product strings, never port guesses.
+        if ($product !== '' && !in_array(strtolower($product), ['tcpwrapped', 'unknown'], true)) {
             $norm = normalize_product($product);
-            if ($norm) {
-                $keywords[] = $norm;
-                if ($version) { $keywords[] = $norm . ' ' . $version; }
+            if ($norm !== '') {
+                $kw = $version !== '' ? $norm . ' ' . $version : $norm;
+                $confidence = $version !== '' ? 'Medium' : 'Low';
+                if (!isset($kw_map[$kw])) {
+                    $kw_map[$kw] = ['contexts' => [], 'confidence' => $confidence];
+                }
+                $kw_map[$kw]['contexts'][] = $context;
+                if ($version !== '') {
+                    $kw_map[$kw]['confidence'] = 'Medium';
+                }
             }
-        }
-        foreach ($inferred as $kw) {
-            $normalized = normalize_product($kw);
-            if ($normalized) { $keywords[] = $normalized; }
-        }
-        if ($svc_name && !in_array(strtolower($svc_name), ['tcpwrapped', 'unknown', 'http', 'https', 'ssl'], true)) {
-            $keywords[] = $svc_name;
-        }
-        $keywords = array_unique(array_filter($keywords));
-        $service_label = trim("$product $version") ?: "Port $port_id";
-
-        $keywords = empty($inferred) ? array_slice($keywords, 0, 3) : array_slice($keywords, 0, 1);
-        foreach ($keywords as $kw) {
-            if (strlen(trim($kw)) >= 2) { $all_kw_map[$kw][] = ['port_id' => $port_id, 'service_label' => $service_label]; }
         }
     }
 
-    // Cap API fan-out: 8 keywords ≈ 16-24 upstream requests per scan.
-    $all_kw_map = array_slice($all_kw_map, 0, 8, true);
+    // ---- CPE correlation (bounded fan-out; results are cached). -------------
+    $cpe_map = array_slice($cpe_map, 0, 4, true);
+    foreach ($cpe_map as $cpe => $contexts) {
+        $intel['cpe_lookups']++;
+        $hits = [];
 
-    if ($all_kw_map) {
+        if (NVD_API_KEY) {
+            foreach (query_nvd_cpe($cpe, 40) as $hit) {
+                $hit['confidence']  = 'High';
+                $hit['match_basis'] = 'cpe';
+                $hit['matched_cpe'] = $cpe;
+                $hits[] = $hit;
+            }
+        }
+        foreach (vl_cpe_search($cpe, 40) as $rec) {
+            $hit = vs_finding_from_vl_record($rec, 'Vulnerability-Lookup CPE', $cpe);
+            if ($hit['id'] !== '') { $hits[] = $hit; }
+        }
+
+        // De-duplicate before applying the per-CPE cap.
+        $dedup = [];
+        foreach ($hits as $hit) { $dedup[$hit['id']] = $hit; }
+        foreach (vs_top_cpe_hits(array_values($dedup), 20) as $hit) {
+            foreach ($contexts as $ctx) {
+                $add_finding($hit, $ctx['port_id'], $ctx['service_label']);
+            }
+        }
+    }
+
+    // ---- Keyword fallback (only detected products/versions). ----------------
+    $kw_map = array_slice($kw_map, 0, 6, true);
+    if ($kw_map) {
         $requests = [];
         $req_meta = [];
-        foreach (array_keys($all_kw_map) as $kw) {
+        foreach ($kw_map as $kw => $info) {
             $kw_enc = urlencode($kw);
             if (NVD_API_KEY) {
                 $req_meta[] = ['source' => 'nvd', 'kw' => $kw];
@@ -153,6 +176,7 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
                 $requests[] = ['url' => OPENCVE_API_BASE . 'cves?search=' . $kw_enc . '&limit=20', 'headers' => ['Accept: application/json'], 'userpwd' => OPENCVE_USER . ':' . OPENCVE_PASS, 'timeout' => 12];
             }
         }
+        $intel['keyword_lookups'] = count($kw_map);
 
         foreach (safe_curl_multi($requests) as $i => $data) {
             if (!$data || !is_array($data)) { continue; }
@@ -176,7 +200,7 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
                     }
                     $desc = 'No description.';
                     foreach ($cve['descriptions'] ?? [] as $d) {
-                        if ($d['lang'] === 'en') { $desc = $d['value']; break; }
+                        if (($d['lang'] ?? '') === 'en') { $desc = $d['value']; break; }
                     }
                     $cwe = '';
                     foreach ($cve['weaknesses'] ?? [] as $w) {
@@ -222,15 +246,33 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
             }
 
             foreach ($hits as $hit) {
-                foreach ($all_kw_map[$kw] as $ctx) {
+                $hit['confidence']  = $kw_map[$kw]['confidence'] ?? 'Low';
+                $hit['match_basis'] = 'keyword';
+                foreach ($kw_map[$kw]['contexts'] as $ctx) {
                     $add_finding($hit, $ctx['port_id'], $ctx['service_label']);
                 }
             }
         }
     }
 
+    // Non-CPE advisory lookups may return CVEs without a CVSS score. Try to
+    // fill those from the CPE-aware Vulnerability-Lookup record.
+    foreach ($findings as $id => &$finding) {
+        if ((float)($finding['cvss'] ?? 0) > 0 || !preg_match('/^CVE-\d{4}-\d+$/', (string)$id)) { continue; }
+        $rec = vl_lookup_cve($id);
+        if (!$rec) { continue; }
+        if ((float)$rec['cvss'] > 0) {
+            $finding['cvss']     = (float)$rec['cvss'];
+            $finding['severity'] = $rec['severity'];
+            $finding['vector']   = $rec['vector'] ?: ($finding['vector'] ?? '');
+            $finding['summary']  = $finding['summary'] ?? $rec['summary'];
+        }
+    }
+    unset($finding);
+
     // Shodan: internet-exposure CVEs + ports our scanner missed.
     $shodan_data = query_shodan($ip);
+    $intel['shodan_intel'] = $shodan_data['intel'] ?? null;
     foreach (($shodan_data['vulns'] ?? []) as $hit) {
         if (!isset($findings[$hit['id']])) {
             $hit['port']             = $hit['port'] ?? 'External';
@@ -254,6 +296,7 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
     // Censys: service enrichment + product CVE lookups.
     $censys_data = query_censys($ip);
     if ($censys_data && !isset($censys_data['error'])) {
+        $intel['censys_used'] = true;
         foreach (extract_censys_services($censys_data) as $csvc) {
             $port_id = $csvc['port'];
             $product = $csvc['product'];
@@ -261,7 +304,7 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
 
             $found = false;
             foreach ($open_ports as &$op) {
-                if ($op['port'] == $port_id) {
+                if ((string)($op['port'] ?? '') === (string)$port_id) {
                     if (empty($op['product']) && $product) { $op['product'] = $product; }
                     if (empty($op['version']) && $version) { $op['version'] = $version; }
                     $found = true; break;
@@ -277,11 +320,15 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
                 foreach (query_nvd($norm . ' ' . $version, 20) as $hit) {
                     $hit['affected_service'] = "$product $version";
                     $hit['port']             = $port_id;
+                    $hit['confidence']       = 'Medium';
+                    $hit['match_basis']      = 'censys';
                     if (!isset($findings[$hit['id']])) { $findings[$hit['id']] = $hit; }
                 }
                 foreach (query_circl($norm, 10) as $hit) {
                     $hit['affected_service'] = "$product $version";
                     $hit['port']             = $port_id;
+                    $hit['confidence']       = 'Low';
+                    $hit['match_basis']      = 'censys';
                     if (!isset($findings[$hit['id']])) { $findings[$hit['id']] = $hit; }
                 }
             }
@@ -293,12 +340,11 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
 
     usort($findings, function ($a, $b) {
         $order = ['Critical' => 5, 'High' => 4, 'Medium' => 3, 'Low' => 2, 'Info' => 1, 'Unknown' => 0];
-        $sa = $order[$a['severity']] ?? 0;
-        $sb = $order[$b['severity']] ?? 0;
+        $sa = $order[$a['severity'] ?? 'Unknown'] ?? 0;
+        $sb = $order[$b['severity'] ?? 'Unknown'] ?? 0;
         if ($sa !== $sb) { return $sb - $sa; }
-        return $b['cvss'] <=> $a['cvss'];
+        return (float)($b['cvss'] ?? 0) <=> (float)($a['cvss'] ?? 0);
     });
 
-    return [$findings, $open_ports];
+    return [$findings, $open_ports, $intel];
 }
-

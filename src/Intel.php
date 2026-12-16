@@ -173,6 +173,58 @@ function query_nvd(string $keyword, int $limit = 30): array {
     return $results;
 }
 
+/**
+ * Version-aware NVD lookup by CPE (NVD API 2.0 virtualMatchString).
+ * Unlike keywordSearch this only returns CVEs whose configuration actually
+ * contains the detected CPE, which removes most product-name false positives.
+ */
+function query_nvd_cpe(string $cpe, int $limit = 50): array {
+    $cpe = trim($cpe);
+    if (!NVD_API_KEY || !preg_match('/^cpe:2\.3:[aho*]:/i', $cpe)) return [];
+
+    $url = NVD_API_BASE . '?virtualMatchString=' . rawurlencode($cpe)
+        . '&resultsPerPage=' . max(1, min(100, $limit));
+    $res = safe_curl($url, ['apiKey: ' . NVD_API_KEY], null, 18);
+    if (!is_array($res) || empty($res['vulnerabilities'])) return [];
+
+    $results = [];
+    foreach (array_slice($res['vulnerabilities'], 0, $limit) as $v) {
+        $cve = $v['cve'] ?? [];
+        $id  = (string)($cve['id'] ?? '');
+        if ($id === '' || isset($results[$id])) continue;
+
+        $score = 0.0;
+        $vector = '';
+        foreach (['cvssMetricV31', 'cvssMetricV30', 'cvssMetricV2'] as $mk) {
+            if (!empty($cve['metrics'][$mk][0]['cvssData']['baseScore'])) {
+                $score  = (float)$cve['metrics'][$mk][0]['cvssData']['baseScore'];
+                $vector = (string)($cve['metrics'][$mk][0]['cvssData']['vectorString'] ?? '');
+                break;
+            }
+        }
+        $desc = 'No description available.';
+        foreach (($cve['descriptions'] ?? []) as $d) {
+            if (($d['lang'] ?? '') === 'en') { $desc = (string)$d['value']; break; }
+        }
+        $cwe = '';
+        foreach (($cve['weaknesses'] ?? []) as $w) {
+            $cwe = (string)($w['description'][0]['value'] ?? '');
+            if ($cwe !== '') break;
+        }
+        $results[$id] = [
+            'id'        => $id,
+            'cvss'      => $score,
+            'severity'  => classify_severity($score),
+            'summary'   => $desc,
+            'source'    => 'NVD CPE',
+            'vector'    => $vector,
+            'cwe'       => $cwe,
+            'published' => substr((string)($cve['published'] ?? ''), 0, 10),
+        ];
+    }
+    return array_values($results);
+}
+
 function query_circl(string $keyword, int $limit = 20): array {
     $keyword = trim($keyword);
     if (strlen($keyword) < 2) return [];

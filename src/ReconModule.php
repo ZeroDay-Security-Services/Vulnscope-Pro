@@ -6,10 +6,10 @@ declare(strict_types=1);
 
 
 /**
- * MODULE 1 — Comprehensive Recon (no-Nmap discovery).
- * Returns: dns, nameservers, ports, banners, whois — structured JSON.
+ * MODULE 1 — Comprehensive Recon (Nmap when installed, native sockets otherwise).
+ * Returns: dns, nameservers, ports, banners, whois, nmap — structured JSON.
  */
-function vs_module1_recon(string $host, string $ip): array {
+function vs_module1_recon(string $host, string $ip, array $nmapOpts = []): array {
     $recon = [
         'host'         => $host,
         'ip'           => $ip,
@@ -19,6 +19,8 @@ function vs_module1_recon(string $host, string $ip): array {
         'ports'        => [],
         'banners'      => [],
         'whois'        => null,
+        'nmap'         => null,
+        'scan_engine'  => 'unknown',
         'errors'       => [],
     ];
 
@@ -56,27 +58,43 @@ function vs_module1_recon(string $host, string $ip): array {
     if ($recon['dns']['A'] === [] && $host === $ip) { $recon['dns']['A'][] = $ip; }
     $recon['dns']['NS'] = array_values(array_unique($recon['nameservers']));
 
-    // ---- Port scan + banner grab: Nmap engine when the binary exists, PHP sockets otherwise ----
+    // ---- Port scan: real Nmap engine, honest banner fallback when unavailable ----
     try {
-        $raw_xml  = run_nmap($host);
-        $recon['scan_engine'] = (strpos($raw_xml, 'php-socket-fallback') !== false) ? 'PHP Socket' : 'Nmap';
-        $scan_xml = @simplexml_load_string($raw_xml);
-        if ($scan_xml) {
-            foreach ($scan_xml->host->ports->port as $p) {
-                $portId  = (string)$p['portid'];
-                $product = (string)($p->service['product'] ?? '');
-                $version = (string)($p->service['version'] ?? '');
-                $recon['ports'][] = [
-                    'port'    => $portId,
-                    'state'   => (string)($p->state['state'] ?? 'unknown'),
-                    'service' => (string)($p->service['name'] ?? 'unknown'),
-                    'product' => $product,
-                    'version' => $version,
+        $scanOpts = array_merge([
+            'profile'  => 'service',
+            'fallback' => true,
+            'timeout'  => 240,
+        ], $nmapOpts);
+        $scan = vs_nmap_scan($host, $scanOpts);
+        $recon['nmap']        = vs_nmap_public($scan);
+        $recon['scan_engine'] = $scan['engine'] === 'nmap'
+            ? 'Nmap' . (!empty($scan['version']) ? ' ' . $scan['version'] : '')
+            : 'PHP socket fallback';
+        foreach (($scan['ports'] ?? []) as $p) {
+            $portId  = (string)($p['port'] ?? '');
+            $product = (string)($p['product'] ?? '');
+            $version = (string)($p['version'] ?? '');
+            $recon['ports'][] = [
+                'port'      => $portId,
+                'protocol'  => (string)($p['protocol'] ?? 'tcp'),
+                'state'     => (string)($p['state'] ?? 'unknown'),
+                'service'   => (string)($p['service'] ?? 'unknown'),
+                'product'   => $product,
+                'version'   => $version,
+                'extrainfo' => (string)($p['extrainfo'] ?? ''),
+                'cpe'       => $p['cpe'] ?? [],
+                'cpes'      => $p['cpes'] ?? [],
+                'scripts'   => $p['scripts'] ?? [],
+            ];
+            if ($product !== '' || $version !== '') {
+                $recon['banners'][] = [
+                    'port'   => $portId,
+                    'banner' => trim($product . ' ' . $version . ' ' . (string)($p['extrainfo'] ?? '')),
                 ];
-                if ($version !== '') {
-                    $recon['banners'][] = ['port' => $portId, 'banner' => $version];
-                }
             }
+        }
+        if (!empty($scan['errors'])) {
+            $recon['errors'] = array_merge($recon['errors'], $scan['errors']);
         }
     } catch (Throwable $e) {
         $recon['errors'][] = 'Port scan: ' . $e->getMessage();

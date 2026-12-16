@@ -27,6 +27,11 @@ defined('CENSYS_API_TOKEN') or define('CENSYS_API_TOKEN', getenv('CENSYS_API_TOK
 defined('OPENCVE_USER')     or define('OPENCVE_USER',     getenv('OPENCVE_USER')     ?: '');
 defined('OPENCVE_PASS')     or define('OPENCVE_PASS',     getenv('OPENCVE_PASS')     ?: '');
 
+// Nmap engine. NMAP_PATH is optional: when empty the scanner probes PATH and
+// the usual install locations. NMAP_ENABLE=0 forces the native socket fallback.
+defined('NMAP_PATH')        or define('NMAP_PATH',        getenv('NMAP_PATH')        ?: '');
+defined('NMAP_ENABLE')      or define('NMAP_ENABLE',      getenv('NMAP_ENABLE')      ?: 'true');
+
 // Intel API endpoints
 define('CIRCL_API_BASE',   'https://cve.circl.lu/api/');
 define('NVD_API_BASE',     'https://services.nvd.nist.gov/rest/json/cves/2.0');

@@ -19,6 +19,107 @@ if (isset($_GET['action'])) {
         exit;
     }
 
+    /* =========================================================
+       NMAP ENGINE — real port/service scan + NSE vulnerability checks
+       ========================================================= */
+
+    /* ---- action=nmap-status — engine availability ---- */
+    if ($_GET['action'] === 'nmap-status') {
+        echo json_encode([
+            'success' => true,
+            'nmap'    => vs_nmap_status(),
+            'php'     => PHP_VERSION,
+            'proc_open' => function_exists('proc_open'),
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    /* ---- action=nmap — standalone Nmap scan ---- */
+    if ($_GET['action'] === 'nmap') {
+        try {
+            $validation = validate_target(trim($_POST['target'] ?? ''));
+            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $host = $validation['host'];
+            $ip   = $validation['ip'];
+
+            $status = vs_nmap_status();
+            if (!$status['available']) {
+                echo json_encode([
+                    'success' => false,
+                    'message' => 'Nmap is not installed or NMAP_ENABLE=0. ' . $status['install_hint'],
+                    'nmap'    => $status,
+                ], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+
+            $profile = strtolower((string)($_POST['profile'] ?? 'service'));
+            if (!in_array($profile, ['fast', 'service', 'vuln', 'full'], true)) $profile = 'service';
+            $nse = ($_POST['nse'] ?? '1') !== '0';
+            $safe = ($_POST['safe'] ?? '0') === '1';
+            $scripts = vs_nmap_sanitize_scripts((string)($_POST['scripts'] ?? ''));
+            if ($nse && $scripts === '' && $profile !== 'fast') {
+                $scripts = ($profile === 'vuln' && !$safe) ? 'vuln' : vs_nmap_safe_scripts();
+            }
+
+            $scan = vs_nmap_scan($host, [
+                'profile'     => $profile,
+                'ports'       => (string)($_POST['ports'] ?? ''),
+                'scripts'     => $scripts,
+                'no_scripts'  => !$nse,
+                'safe'        => $safe,
+                'os'          => ($_POST['os'] ?? '0') === '1',
+                'timeout'     => (int)($_POST['timeout'] ?? 240),
+                'fallback'    => ($_POST['fallback'] ?? '0') === '1',
+            ]);
+            $public = vs_nmap_public($scan);
+            $nseFindings = vs_nse_findings($scan);
+            try { enrich_findings_intel($nseFindings); } catch (Throwable $e) { /* intel is best-effort */ }
+            $exposure = vs_exposure_findings($scan['ports'] ?? []);
+            $findings = vs_normalize_findings(array_merge($nseFindings, $exposure));
+            $risk = calculate_risk_score($findings, count($scan['ports'] ?? []));
+
+            $dist = ['critical' => 0, 'high' => 0, 'medium' => 0, 'low' => 0, 'info' => 0];
+            foreach ($findings as $f) {
+                $key = strtolower((string)($f['severity'] ?? 'info'));
+                if (!isset($dist[$key])) $key = 'info';
+                $dist[$key]++;
+            }
+
+            echo json_encode([
+                'success'   => true,
+                'scan_type' => 'nmap',
+                'target'    => $host,
+                'ip'        => $ip,
+                'findings'  => $findings,
+                'scan'      => $public,
+                'recon'     => ['host' => $host, 'ip' => $ip, 'ports' => $scan['ports'] ?? [], 'nmap' => $public],
+                'summary'   => [
+                    'target'           => $host,
+                    'ip'               => $ip,
+                    'risk_score'       => $risk,
+                    'open_ports_count' => count($scan['ports'] ?? []),
+                    'total_findings'   => count($findings),
+                    'nse_findings'     => count($nseFindings),
+                    'scan_engine'      => $public['engine'] === 'nmap'
+                        ? 'Nmap ' . ($public['version'] ?: '')
+                        : 'PHP socket fallback',
+                    'nmap_engine'      => $public['engine'],
+                    'nmap_version'     => $public['version'],
+                    'nmap_profile'     => $public['profile'],
+                    'duration_ms'      => $public['duration_ms'],
+                    'timed_out'        => $public['timed_out'],
+                ],
+                'severity_distribution' => $dist,
+                'api_status' => get_api_status(),
+            ], JSON_UNESCAPED_UNICODE);
+        } catch (Throwable $e) {
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+        }
+        exit;
+    }
+
+    /* ---- action=scan — CVE / service intelligence scan ---- */
     if ($_GET['action'] === 'scan') {
         try {
             $target_raw = trim($_POST['target'] ?? '');
@@ -28,11 +129,32 @@ if (isset($_GET['action'])) {
             $host = $validation['host'];
             $ip   = $validation['ip'];
 
+            $profile = strtolower((string)($_POST['profile'] ?? 'service'));
+            if (!in_array($profile, ['fast', 'service', 'vuln', 'full'], true)) $profile = 'service';
+            $safe = ($_POST['safe'] ?? '0') === '1';
+            $nse = ($_POST['nse'] ?? '1') !== '0';
+            $requestedScripts = vs_nmap_sanitize_scripts((string)($_POST['scripts'] ?? ''));
+            if ($nse && $requestedScripts === '' && !$safe && $profile === 'vuln') {
+                $requestedScripts = 'vuln'; // let vs_nmap_scan apply the full category
+            }
+            $nmapOpts = [
+                'profile'    => $profile,
+                'ports'      => (string)($_POST['ports'] ?? ''),
+                'scripts'    => $requestedScripts ?: ($nse ? vs_nmap_safe_scripts() : ''),
+                'no_scripts' => !$nse,
+                'safe'       => $safe,
+                'os'         => ($_POST['os'] ?? '0') === '1',
+                'timeout'    => (int)($_POST['timeout'] ?? 240),
+                'fallback'   => ($_POST['fallback'] ?? '1') === '1',
+            ];
+            $cache_excluded = array_intersect_key($_POST, array_flip(['target', 'profile', 'ports', 'scripts', 'safe', 'nse', 'os']));
+            $cache_key = $ip . ':' . substr(md5(json_encode($cache_excluded)), 0, 12);
+
             $cache_ttl = 1800;
             if ($db) {
                 try {
                     $cs = $db->prepare('SELECT response_json, cached_at FROM scan_cache WHERE ip_key = ?');
-                    $cs->execute([$ip]);
+                    $cs->execute([$cache_key]);
                     $crow = $cs->fetch(PDO::FETCH_ASSOC);
                     if ($crow && (time() - (int)$crow['cached_at'] < $cache_ttl)) {
                         $cached = json_decode($crow['response_json'], true);
@@ -46,356 +168,27 @@ if (isset($_GET['action'])) {
                 } catch (Exception $e) { /* cache miss — proceed with full scan */ }
             }
 
-            $nmap_xml   = run_nmap($host);
-            $xml        = @simplexml_load_string($nmap_xml);
-            $findings   = [];
-            $open_ports = [];
-            $nse_findings = [];
+            $nmap = vs_nmap_scan($host, $nmapOpts);
+            $public = vs_nmap_public($nmap);
+            $nseFindings = vs_nse_findings($nmap);
+            try { enrich_findings_intel($nseFindings); } catch (Throwable $e) { /* intel is best-effort */ }
 
-            $add_finding = function(array $hit, string $port_id, string $service_label) use (&$findings) {
-                $hit['affected_service'] = $hit['affected_service'] ?? $service_label;
-                $hit['port']             = $hit['port'] ?? $port_id;
-                $id = $hit['id'];
-                if (!isset($findings[$id])) {
-                    $findings[$id] = $hit;
-                } else {
-                    $src = $hit['source'] ?? '';
-                    if ($src && !str_contains($findings[$id]['source'] ?? '', $src)) {
-                        $findings[$id]['source'] .= ' / ' . $src;
-                    }
-                    if (($findings[$id]['cvss'] ?? 0) == 0 && ($hit['cvss'] ?? 0) > 0) {
-                        $findings[$id]['cvss']     = $hit['cvss'];
-                        $findings[$id]['severity'] = $hit['severity'];
-                    }
-                }
-            };
-
-            $all_kw_map = [];
-            if ($xml && isset($xml->host->ports->port)) {
-                foreach ($xml->host->ports->port as $p) {
-                    $state = (string)($p->state['state'] ?? '');
-                    if ($state !== 'open' && $state !== 'open|filtered') continue;
-
-                    $svc      = $p->service;
-                    $svc_name = (string)($svc['name']    ?? '');
-                    $product  = (string)($svc['product'] ?? '');
-                    $version  = (string)($svc['version'] ?? '');
-                    $port_id  = (string)($p['portid']    ?? '');
-                    $port_int = (int)$port_id;
-
-                    $inferred_products = [];
-                    if (empty($product) || in_array(strtolower($svc_name), ['tcpwrapped', 'unknown', ''])) {
-                        [$inf_svc, $inf_prod, $inf_keywords] = port_to_products($port_int);
-                        if ($inf_prod !== 'unknown') {
-                            if (empty($product)) $product  = $inf_prod;
-                            if (empty($svc_name)) $svc_name = $inf_svc;
-                            $inferred_products = $inf_keywords;
-                        }
-                    }
-
-                    $open_ports[] = [
-                        'port'    => $port_id,
-                        'service' => $svc_name ?: 'unknown',
-                        'product' => $product,
-                        'version' => $version,
-                    ];
-
-                    $keywords = [];
-                    if ($product && !in_array(strtolower($product), ['tcpwrapped', 'unknown'])) {
-                        $norm = normalize_product($product);
-                        if ($norm) {
-                            $keywords[] = $norm;
-                            if ($version) $keywords[] = $norm . ' ' . $version;
-                        }
-                    }
-                    foreach ($inferred_products as $kw) {
-                        $normalized = normalize_product($kw);
-                        if ($normalized) $keywords[] = $normalized;
-                    }
-                    if ($svc_name && !in_array(strtolower($svc_name), ['tcpwrapped','unknown','http','https','ssl'])) {
-                        $keywords[] = $svc_name;
-                    }
-
-                    $keywords = array_unique(array_filter($keywords));
-                    $service_label = trim("$product $version") ?: "Port $port_id";
-
-                    $was_inferred = !empty($inferred_products);
-                    if ($was_inferred) {
-                        $keywords = array_slice($keywords, 0, 1);
-                    } else {
-                        $keywords = array_slice($keywords, 0, 3);
-                    }
-
-                    foreach ($keywords as $kw) {
-                        if (strlen(trim($kw)) >= 2) {
-                            $all_kw_map[$kw][] = ['port_id' => $port_id, 'service_label' => $service_label];
-                        }
-                    }
-                    foreach ($p->script as $script) {
-                        $script_id  = strtolower((string)($script['id'] ?? ''));
-                        $script_out = trim((string)($script['output'] ?? ''));
-
-                        if (preg_match_all('/CVE-\d{4}-\d+/i', $script_out, $cve_matches)) {
-                            foreach ($cve_matches[0] as $cve_id) {
-                                $cve_id = strtoupper($cve_id);
-                                if (isset($findings[$cve_id])) continue;
-                                $enriched = enrich_cve_from_circl($cve_id);
-                                if (!$enriched) {
-                                    $enriched = [
-                                        'id'        => $cve_id,
-                                        'cvss'      => 7.0,
-                                        'severity'  => 'High',
-                                        'summary'   => 'Detected by Nmap NSE vuln script: ' . $script_id,
-                                        'source'    => 'Nmap NSE',
-                                        'vector'    => '',
-                                        'cwe'       => '',
-                                        'published' => '',
-                                    ];
-                                } else {
-                                    $enriched['source'] = 'Nmap NSE / CIRCL';
-                                }
-                                $add_finding($enriched, $port_id, $service_label);
-                            }
-                        }
-
-                        $known_critical = [
-                            'smb-vuln-ms17-010'  => ['MS17-010 (EternalBlue)', 9.8],
-                            'smb-vuln-ms08-067'  => ['MS08-067 Netapi RCE',   10.0],
-                            'ssl-heartbleed'     => ['CVE-2014-0160 Heartbleed', 7.5],
-                            'ssl-drown'          => ['CVE-2016-0800 DROWN',   5.9],
-                            'ssl-poodle'         => ['CVE-2014-3566 POODLE',  3.4],
-                            'smb-vuln-conficker'  => ['MS08-067 Conficker',   10.0],
-                            'http-shellshock'    => ['CVE-2014-6271 Shellshock', 9.8],
-                            'ftp-anon'           => ['Anonymous FTP Access',   5.0],
-                        ];
-                        if (isset($known_critical[$script_id]) && str_contains(strtolower($script_out), 'vulnerable')) {
-                            [$vuln_name, $cvss_score] = $known_critical[$script_id];
-                            $fake_id = 'NSE-' . strtoupper(str_replace(['-', '_'], '', $script_id));
-                            if (!isset($findings[$fake_id])) {
-                                $findings[$fake_id] = [
-                                    'id'              => $fake_id,
-                                    'cvss'            => $cvss_score,
-                                    'severity'        => classify_severity($cvss_score),
-                                    'summary'         => $vuln_name . ' — ' . substr($script_out, 0, 200),
-                                    'source'          => 'Nmap NSE',
-                                    'vector'          => '',
-                                    'cwe'             => '',
-                                    'published'       => '',
-                                    'affected_service'=> $service_label,
-                                    'port'            => $port_id,
-                                ];
-                            }
-                        }
-                    }
-                }
+            $cveFindings = [];
+            $openPorts = $nmap['ports'] ?? [];
+            $intelMeta = [];
+            $intelError = null;
+            try {
+                [$cveFindings, $openPorts, $intelMeta] = vs_correlate_cves($nmap['ports'] ?? [], $ip);
+            } catch (Throwable $ie) {
+                $intelError = $ie->getMessage();
             }
 
-            if (!empty($all_kw_map)) {
-                $unique_kws = array_keys($all_kw_map);
-                $requests   = [];
-                $req_meta   = [];
-
-                foreach ($unique_kws as $kw) {
-                    $kw_enc = urlencode($kw);
-                    if (NVD_API_KEY) {
-                        $req_meta[] = ['source' => 'nvd', 'kw' => $kw];
-                        $requests[] = [
-                            'url'     => NVD_API_BASE . '?keywordSearch=' . $kw_enc . '&resultsPerPage=25',
-                            'headers' => ['apiKey: ' . NVD_API_KEY],
-                            'timeout' => 12,
-                        ];
-                    }
-                    $req_meta[] = ['source' => 'circl', 'kw' => $kw];
-                    $requests[] = [
-                        'url'     => CIRCL_API_BASE . 'search/' . $kw_enc,
-                        'headers' => [],
-                        'timeout' => 10,
-                    ];
-                    // OpenCVE request
-                    if (OPENCVE_USER && OPENCVE_PASS) {
-                        $req_meta[] = ['source' => 'opencve', 'kw' => $kw];
-                        $requests[] = [
-                            'url'     => OPENCVE_API_BASE . 'cves?search=' . $kw_enc . '&limit=20',
-                            'headers' => ['Accept: application/json'],
-                            'userpwd' => OPENCVE_USER . ':' . OPENCVE_PASS,
-                            'timeout' => 12,
-                        ];
-                    }
-                }
-
-                $responses = safe_curl_multi($requests);
-
-                foreach ($responses as $i => $data) {
-                    if (!$data || !is_array($data)) continue;
-                    $meta = $req_meta[$i];
-                    $kw   = $meta['kw'];
-                    $src  = $meta['source'];
-
-                    $hits = [];
-                    if ($src === 'nvd') {
-                        foreach ($data['vulnerabilities'] ?? [] as $v) {
-                            $cve   = $v['cve'] ?? [];
-                            $id    = $cve['id'] ?? '';
-                            if (!$id) continue;
-                            $score = 0; $vector = '';
-                            foreach (['cvssMetricV31','cvssMetricV30','cvssMetricV2'] as $mk) {
-                                if (!empty($cve['metrics'][$mk])) {
-                                    $m = $cve['metrics'][$mk][0];
-                                    $score  = $m['cvssData']['baseScore'] ?? 0;
-                                    $vector = $m['cvssData']['vectorString'] ?? '';
-                                    break;
-                                }
-                            }
-                            $desc = 'No description.';
-                            foreach ($cve['descriptions'] ?? [] as $d) {
-                                if ($d['lang'] === 'en') { $desc = $d['value']; break; }
-                            }
-                            $cwe = '';
-                            foreach ($cve['weaknesses'] ?? [] as $w) {
-                                $cwe = $w['description'][0]['value'] ?? ''; if ($cwe) break;
-                            }
-                            $hits[] = [
-                                'id' => $id, 'cvss' => (float)$score,
-                                'severity' => classify_severity($score), 'summary' => $desc,
-                                'source' => 'NVD', 'vector' => $vector, 'cwe' => $cwe,
-                                'published' => substr($cve['published'] ?? '', 0, 10),
-                            ];
-                        }
-                    } elseif ($src === 'circl') {
-                        $items = isset($data[0]) ? $data : ($data['results'] ?? []);
-                        foreach (array_slice($items, 0, 15) as $cve) {
-                            $id = $cve['id'] ?? ($cve['cve_id'] ?? '');
-                            if (!$id) continue;
-                            $score = (float)($cve['cvss'] ?? $cve['cvss_score'] ?? 0);
-                            $hits[] = [
-                                'id' => $id, 'cvss' => $score,
-                                'severity' => classify_severity($score),
-                                'summary' => $cve['summary'] ?? $cve['description'] ?? 'No summary.',
-                                'source' => 'CIRCL', 'vector' => $cve['cvss-vector'] ?? '',
-                                'cwe' => $cve['cwe'] ?? '',
-                                'published' => substr($cve['Published'] ?? $cve['published'] ?? '', 0, 10),
-                            ];
-                        }
-                    } elseif ($src === 'opencve') {
-                        $items = $data['results'] ?? $data;
-                        if (!is_array($items)) continue;
-                        foreach (array_slice($items, 0, 20) as $item) {
-                            $id = $item['cve_id'] ?? $item['id'] ?? '';
-                            if (!$id) continue;
-                            $score = 0; $vector = '';
-                            foreach (['cvssV31','cvssV30','cvssV2'] as $mk) {
-                                if (!empty($item['metrics'][$mk]['data']['score'])) {
-                                    $score  = (float)$item['metrics'][$mk]['data']['score'];
-                                    $vector = $item['metrics'][$mk]['data']['vector'] ?? '';
-                                    break;
-                                }
-                            }
-                            if (!$score && isset($item['cvss'])) $score = (float)$item['cvss'];
-                            $desc = '';
-                            if (!empty($item['description'])) {
-                                if (is_string($item['description'])) $desc = $item['description'];
-                                elseif (is_array($item['description'])) {
-                                    foreach ($item['description'] as $d) {
-                                        if (($d['lang']??'') === 'en') { $desc = $d['value']; break; }
-                                    }
-                                    if (!$desc) $desc = $item['description'][0]['value'] ?? '';
-                                }
-                            }
-                            $hits[] = [
-                                'id' => $id, 'cvss' => $score,
-                                'severity' => classify_severity($score),
-                                'summary' => $desc ?: 'No description.',
-                                'source' => 'OpenCVE', 'vector' => $vector,
-                                'cwe' => $item['cwe'] ?? '',
-                                'published' => substr($item['created_at'] ?? $item['published'] ?? '', 0, 10),
-                            ];
-                        }
-                    }
-
-                    foreach ($hits as $hit) {
-                        foreach ($all_kw_map[$kw] as $ctx) {
-                            $add_finding($hit, $ctx['port_id'], $ctx['service_label']);
-                        }
-                    }
-                }
-            }
-
-            $shodan_data = query_shodan($ip);
-            foreach ($shodan_data['vulns'] as $hit) {
-                if (!isset($findings[$hit['id']])) {
-                    $hit['port']            = $hit['port'] ?? 'External';
-                    $hit['affected_service']= $hit['affected_service'] ?? 'Internet-facing exposure (Shodan)';
-                    $findings[$hit['id']]   = $hit;
-                } else {
-                    if (!str_contains($findings[$hit['id']]['source'], 'Shodan'))
-                        $findings[$hit['id']]['source'] .= ' / Shodan';
-                    if ($findings[$hit['id']]['cvss'] == 0 && $hit['cvss'] > 0) {
-                        $findings[$hit['id']]['cvss']     = $hit['cvss'];
-                        $findings[$hit['id']]['severity'] = $hit['severity'];
-                    }
-                }
-            }
-
-            // Merge Shodan-observed ports (those our scanner missed)
-            $existing_ports = array_column($open_ports, 'port');
-            foreach ($shodan_data['ports'] as $sp) {
-                if (!in_array($sp, $existing_ports)) {
-                    $open_ports[] = [
-                        'port'    => $sp,
-                        'service' => 'unknown',
-                        'product' => 'Observed by Shodan',
-                        'version' => '',
-                    ];
-                }
-            }
-
-            $censys_data = query_censys($ip);
-            if ($censys_data && !isset($censys_data['error'])) {
-                foreach (extract_censys_services($censys_data) as $csvc) {
-                    $port_id = $csvc['port'];
-                    $product = $csvc['product'];
-                    $version = $csvc['version'];
-
-                    $found = false;
-                    foreach ($open_ports as &$op) {
-                        if ($op['port'] === $port_id) {
-                            if (empty($op['product']) && $product) $op['product'] = $product;
-                            if (empty($op['version']) && $version) $op['version'] = $version;
-                            $found = true; break;
-                        }
-                    }
-                    unset($op);
-                    if (!$found && $port_id) {
-                        $open_ports[] = ['port' => $port_id, 'service' => $csvc['service'], 'product' => $product, 'version' => $version];
-                    }
-
-                    // Query CVEs for Censys-detected products
-                    if ($product) {
-                        $norm = normalize_product($product);
-                        foreach (query_nvd($norm . ' ' . $version, 20) as $hit) {
-                            $hit['affected_service'] = "$product $version";
-                            $hit['port']             = $port_id;
-                            if (!isset($findings[$hit['id']])) $findings[$hit['id']] = $hit;
-                        }
-                        foreach (query_circl($norm, 10) as $hit) {
-                            $hit['affected_service'] = "$product $version";
-                            $hit['port']             = $port_id;
-                            if (!isset($findings[$hit['id']])) $findings[$hit['id']] = $hit;
-                        }
-                    }
-                }
-            }
-
-            $findings = array_values($findings);
-            enrich_findings_intel($findings);
-
-            usort($findings, function ($a, $b) {
-                $order = ['Critical' => 5, 'High' => 4, 'Medium' => 3, 'Low' => 2, 'Info' => 1, 'Unknown' => 0];
-                $sa = $order[$a['severity']] ?? 0;
-                $sb = $order[$b['severity']] ?? 0;
-                if ($sa !== $sb) return $sb - $sa;
-                return $b['cvss'] <=> $a['cvss'];
-            });
+            $findings = vs_normalize_findings(array_merge(
+                $nseFindings,
+                $cveFindings,
+                vs_exposure_findings($openPorts)
+            ));
+            $risk_score = calculate_risk_score($findings, count($openPorts));
             $dist = ['critical' => 0, 'high' => 0, 'medium' => 0, 'low' => 0, 'info' => 0];
             foreach ($findings as $f) {
                 $l = strtolower($f['severity'] ?? 'info');
@@ -403,29 +196,44 @@ if (isset($_GET['action'])) {
                 $dist[$l]++;
             }
 
-            $risk_score = calculate_risk_score($findings, count($open_ports));
-
             $response = [
-                'success'              => true,
-                'findings'             => $findings,
-                'api_status'           => get_api_status(),
-                'summary'              => [
+                'success'  => true,
+                'scan_type'=> 'scan',
+                'target'   => $host,
+                'ip'       => $ip,
+                'findings' => $findings,
+                'api_status' => array_merge(get_api_status(), [
+                    'vulnlookup' => 'public API',
+                    'epss'       => 'enabled',
+                    'kev'        => 'enabled',
+                ]),
+                'summary' => [
                     'target'           => $host,
                     'ip'               => $ip,
                     'risk_score'       => $risk_score,
-                    'open_ports_count' => count($open_ports),
+                    'open_ports_count' => count($openPorts),
                     'total_findings'   => count($findings),
-                    'shodan_intel'     => $shodan_data['intel'] ?? null,
+                    'nse_findings'     => count($nseFindings),
+                    'shodan_intel'     => $intelMeta['shodan_intel'] ?? null,
+                    'scan_engine'      => $public['engine'] === 'nmap'
+                        ? 'Nmap ' . ($public['version'] ?: '')
+                        : 'PHP socket fallback',
+                    'nmap_engine'      => $public['engine'],
+                    'nmap_version'     => $public['version'],
+                    'nmap_profile'     => $public['profile'],
+                    'cpe_lookups'      => $intelMeta['cpe_lookups'] ?? 0,
+                    'intel_error'      => $intelError,
                 ],
-                'severity_distribution'=> $dist,
-                'debug_info'           => [
-                    'ports'            => $open_ports,
-                    'censys'           => isset($censys_data['error']) ? null : $censys_data,
-                    'scan_engine'      => str_contains($nmap_xml, 'php-socket-fallback') ? 'PHP Socket' : 'Nmap',
+                'severity_distribution' => $dist,
+                'debug_info' => [
+                    'ports'       => $openPorts,
+                    'censys'      => null,
+                    'scan_engine' => $public['engine'],
                 ],
+                'nmap' => $public,
             ];
 
-            /* ---- 7. Persist to DB & cache ---- */
+            /* ---- Persist to DB & cache ---- */
             if ($db) {
                 try {
                     $stmt = $db->prepare(
@@ -434,24 +242,25 @@ if (isset($_GET['action'])) {
                     );
                     $stmt->execute([
                         $host, $ip, $risk_score,
-                        substr($nmap_xml, 0, 65535),
-                        json_encode($response['debug_info']),
+                        substr(json_encode($public), 0, 65535),
+                        json_encode([
+                            'scan_type' => 'scan',
+                            'nmap'      => $public,
+                            'intel'     => $intelMeta,
+                        ]),
                         json_encode($findings),
                     ]);
-                    // Write to scan cache (REPLACE = upsert)
                     $cstmt = $db->prepare(
                         'INSERT OR REPLACE INTO scan_cache (ip_key, response_json, cached_at) VALUES (?, ?, ?)'
                     );
-                    $cstmt->execute([$ip, json_encode($response, JSON_UNESCAPED_UNICODE), time()]);
+                    $cstmt->execute([$cache_key, json_encode($response, JSON_UNESCAPED_UNICODE), time()]);
                 } catch (Exception $e) {
                     error_log('DB insert: ' . $e->getMessage());
                 }
             }
 
             echo json_encode($response, JSON_UNESCAPED_UNICODE);
-
-
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             http_response_code(500);
             echo json_encode(['success' => false, 'message' => $e->getMessage()]);
         }
@@ -522,8 +331,14 @@ if (isset($_GET['action'])) {
             $host = $validation['host']; $ip = $validation['ip'];
             $cookie = vs_sanitize_cookie(trim((string)($_POST['cookie'] ?? '')));
 
-            // ---- MODULE 1: recon ----
-            $module1 = vs_module1_recon($host, $ip);
+            // ---- MODULE 1: recon (real Nmap engine + NSE checks) ----
+            $module1 = vs_module1_recon($host, $ip, [
+                'profile'  => 'service',
+                'scripts'  => vs_nmap_safe_scripts(),
+                'safe'     => true,
+                'fallback' => true,
+                'timeout'  => 240,
+            ]);
 
             // pick a web port (prefer 80/443, else first HTTP-ish open port)
             $web_port = 0; $tls = false;
@@ -552,22 +367,29 @@ if (isset($_GET['action'])) {
             // ---- MODULE 3: payload scan ----
             $module3 = vs_module3_payloads($host, $web_port, $tls, $probe_paths, $cookie);
 
-            // ---- CVE INTEL: correlate M1 ports against NVD/CIRCL/OpenCVE/Shodan/Censys ----
+            // ---- INTEL: CPE-first CVE correlation + NSE-confirmed findings ----
             // Fail-open: intel outages must never kill an otherwise successful scan.
             $cve_findings = [];
+            $nse_findings = [];
             $enriched_ports = [];
+            $intel_meta = [];
             $intel_error = null;
             try {
-                [$cve_findings, $enriched_ports] = vs_correlate_cves($module1['ports'], $ip);
+                [$cve_findings, $enriched_ports, $intel_meta] = vs_correlate_cves($module1['ports'], $ip);
             } catch (Throwable $ie) {
                 $intel_error = $ie->getMessage();
+            }
+            try {
+                $nse_findings = !empty($module1['nmap']) ? vs_nse_findings($module1['nmap']) : [];
+            } catch (Throwable $ie) {
+                $intel_error = $intel_error ?: ('NSE parse: ' . $ie->getMessage());
             }
 
             // ---- MODULE 4: export envelope (module findings + CVE intel merged) ----
             $response = vs_module4_export($module1, $module2, $module3, $host, $ip, 0);
             $byId = [];
             foreach ($response['findings'] as $f) { $byId[$f['id']] = true; }
-            foreach ($cve_findings as $cf) {
+            foreach (array_merge($nse_findings, $cve_findings) as $cf) {
                 if (empty($cf['id']) || isset($byId[$cf['id']])) { continue; }
                 $byId[$cf['id']] = true;
                 $response['findings'][] = $cf;
@@ -577,7 +399,11 @@ if (isset($_GET['action'])) {
             $response['summary']['web_port'] = $web_port;
             $response['summary']['total_findings'] = count($response['findings']);
             $response['summary']['open_ports_count'] = count($enriched_ports) ?: count($module1['ports']);
-            $response['summary']['scan_engine'] = 'Modular Pipeline + CVE Intel';
+            $response['summary']['scan_engine'] = 'Modular Pipeline + Nmap + CVE Intel';
+            $response['summary']['nmap_engine'] = $module1['nmap']['engine'] ?? 'unavailable';
+            $response['summary']['nmap_version'] = $module1['nmap']['version'] ?? null;
+            $response['summary']['nse_findings'] = count($nse_findings);
+            $response['summary']['cpe_lookups'] = $intel_meta['cpe_lookups'] ?? 0;
             $response['summary']['duration_ms'] = (int)((microtime(true) - $t0) * 1000);
             $response['summary']['cookie_used'] = $cookie !== '';
             if ($intel_error !== null) { $response['summary']['intel_error'] = $intel_error; }
@@ -1286,4 +1112,3 @@ if (isset($_GET['action'])) {
         exit;
     }
 }
-

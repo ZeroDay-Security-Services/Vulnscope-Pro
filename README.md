@@ -1,6 +1,6 @@
 # Vulnscope-Pro
 
-Vulnscope-Pro is a lightweight, dependency-free PHP vulnerability scanner for **asset discovery, web application assessment, and CVE intelligence**. It runs on plain PHP 8 + cURL + SQLite — no Composer, no framework, no Node build step, and no mandatory external binaries.
+Vulnscope-Pro is a lightweight PHP vulnerability scanner for **asset discovery, web application assessment, and CVE intelligence**. It runs on plain PHP 8 + cURL + SQLite — no Composer, no framework, no Node build step. The Docker image bundles **Nmap** as the primary network engine; outside Docker, Nmap is auto-detected (PATH/`NMAP_PATH`) and the scanner falls back to an honest banner-based PHP socket probe when it is absent.
 
 It combines these capabilities in one dashboard:
 
@@ -23,12 +23,14 @@ It combines these capabilities in one dashboard:
 
 | Mode | Action | What it does |
 |------|--------|--------------|
-| **Deep Scan** | `?action=deep` | Full assessment: recon → spider → directory fuzz → passive rules → active rules → CVE/VulnLookup intel. Returns one unified, de-duplicated, scored finding set. |
+| **Deep Scan** | `?action=deep` | Full assessment: Nmap recon + NSE checks → spider → directory fuzz → passive rules → active rules → CPE-aware CVE/VulnLookup intel. Returns one unified, de-duplicated, scored finding set. |
+| **Nmap Scan** | `?action=nmap` | Real port/service detection with Nmap `-sV`, CPE extraction and NSE vulnerability scripts. No dummy output: when Nmap is missing the response says so. |
 | **Spider** | `?action=spider` | Crawl-only. Maps pages, links, forms, parameters, API endpoints and technologies. |
 | **Passive Scan** | `?action=passive` | Crawl + passive analysis only (no attack payloads). |
 | **Active Scan** | `?action=active` | Crawl + parameter/form injection testing. |
-| **Full Pipeline** | `?action=full` | The original M1–M4 pipeline plus CVE correlation. |
-| **CVE Intelligence** | `?action=scan` | Legacy Nmap/NSE + multi-source CVE engine. |
+| **Full Pipeline** | `?action=full` | The original M1–M4 pipeline plus Nmap/NSE and CPE-aware CVE correlation. |
+| **CVE Intelligence** | `?action=scan` | Nmap service scan + NSE + multi-source CVE engine. |
+| **Nmap status** | `?action=nmap-status` | Engine availability, binary path, version and bundled NSE script count. |
 | **Recon / Fuzz / Payloads** | `?action=recon` `fuzz` `payloads` | Individual modules. |
 | **Intel Lookup** | `?action=cve` | CVE detail, keyword search, or `vendor:product` search with CVSS, CWE, EPSS and KEV. |
 | **History** | `?action=history` | Recent stored scans. |
@@ -46,6 +48,23 @@ Deep scans accept `profile=quick|balanced|deep` (default `balanced`), which boun
 
 `POST safe=1` disables time-based active checks. `POST skip_fuzz=1` skips directory brute forcing.
 Deep scans additionally accept `POST context_id=<id>` (authenticated scan context) and `POST policy=<id|name>` (custom scan policy).
+
+### Nmap profiles
+
+`?action=nmap` and `?action=scan` accept:
+
+| Field | Values | Notes |
+|-------|--------|-------|
+| `profile` | `fast`, `service`, `vuln`, `full` | `fast` = top 100 ports, `service` = top 1000 + `-sV`, `vuln` = service scan + full `vuln` NSE category, `full` = all 65,535 TCP ports |
+| `ports` | `80,443,8000-8100`, `all` | Overrides the profile port selection |
+| `scripts` | NSE expression | Custom scripts (validated); defaults to a safe vulnerability subset |
+| `nse` | `1` / `0` | Enable/disable NSE scripts |
+| `safe` | `1` / `0` | `1` prevents an intrusive `vuln` profile from running |
+| `os` | `1` / `0` | Enable OS detection (`-O`); requires raw-socket capability |
+| `timeout` | seconds | Wall-clock budget (20–600) |
+| `fallback` | `1` / `0` | Allow the native socket probe when Nmap is unavailable |
+
+The deep-scan profiles map to Nmap as follows: `quick → fast` (no NSE), `balanced` and `deep → service` with a conservative read-only NSE subset. The scanner never invents a product/version from a port number; CVE lookup only runs on real Nmap CPEs or detected product/version strings.
 
 ---
 
@@ -83,8 +102,10 @@ Hazard bands: `critical / high / elevated / moderate / low`, surfaced on vulnera
 ## 🔎 Detection coverage
 
 **Recon**
-- Port scan with service/version detection (Nmap `-sV`, native async socket fallback)
-- Nmap NSE findings (SMB/EternalBlue, Heartbleed, POODLE, Shellshock, anonymous FTP)
+- Real Nmap port/service/version detection (`-Pn -sV`, CPE extraction, OS matches, host scripts) with automatic `-sT` retry for unprivileged `www-data`
+- Nmap NSE findings (EternalBlue, MS08-067, Heartbleed, POODLE, DROWN, Shellshock, Struts/Drupal/PHP-CGI/HTTP.sys, anonymous FTP, empty DB passwords, default web accounts) with CVSS mapping
+- CPE 2.2→2.3 normalisation and version-aware correlation against NVD `virtualMatchString` and Vulnerability-Lookup CPE search
+- Native async socket fallback that reports only banner-confirmed products/versions (never guesses "Apache" from port 80)
 - DNS A/AAAA/MX/TXT/CNAME/NS, nameservers, whois referral chain, RDAP fallback
 - Exposure analysis for database, cache, remote-admin and container ports
 
@@ -137,11 +158,11 @@ Hazard bands: `critical / high / elevated / moderate / low`, surfaced on vulnera
 
 ## 🪶 Lightweight by design
 
-- **No dependencies**: plain PHP 8, `curl`, `pdo_sqlite`. No Composer, npm, Python or Java runtime.
-- **No mandatory Nmap**: falls back to async PHP sockets.
+- **No framework dependencies**: plain PHP 8, `curl`, `pdo_sqlite`. No Composer, npm, Python or Java runtime.
+- **Nmap in the container**: installed by the Dockerfile with file capabilities so Apache can run real service/version scans; if Nmap is unavailable the fallback is explicitly labelled and only reports observed banners.
 - **Bounded work**: every scan profile caps pages, requests, redirects, body size, JS files and wall-clock time.
 - **Shared crawl data**: the spider fetches each page once; passive and active scanners reuse it.
-- **Persistent intel cache**: CVE/EPSS/KEV lookups are cached in SQLite (12–24 h) to avoid rate limits.
+- **Persistent intel cache**: CVE/EPSS/KEV/CPE lookups are cached in SQLite (15 min–24 h) to avoid rate limits.
 - **Response compression** enabled in the container; the UI lazy-renders findings in batches and honours `prefers-reduced-motion`.
 
 ---
@@ -158,9 +179,15 @@ docker run -d -p 8080:80 --name vulnscope-app \
   vulnscope-pro
 ```
 
-Open [http://localhost:8080](http://localhost:8080).
+Open [http://localhost:8080](http://localhost:8080). The image includes Nmap (`?action=nmap-status` confirms the binary, version and NSE script count). Verify with:
+
+```bash
+curl -H "X-VulnScope-Token: change-me" "http://localhost:8080/?action=nmap-status"
+```
 
 The SQLite history DB lives outside the webroot at `/var/www/vulnscope_v2.sqlite`. Persist it with `-v vulnscope_data:/var/www`.
+
+> If your container runtime drops `NET_RAW`/`NET_ADMIN`, Nmap automatically retries with a TCP connect scan (`-sT`). OS detection (`os=1`) then reports a warning instead of failing the scan.
 
 ### PHP built-in server
 
@@ -180,6 +207,8 @@ Requires PHP 8.x with `curl` and `pdo_sqlite` (`php -m`).
 |----------|---------|---------|
 | `SCAN_TOKEN` | Frontend → backend auth token | `SECURE_SCAN_TOKEN_2024` |
 | `ALLOW_INTERNAL_SCAN` | Allow RFC1918/loopback targets | `true` |
+| `NMAP_PATH` | Explicit path to the Nmap binary (otherwise PATH/common locations) | auto |
+| `NMAP_ENABLE` | Set `0` to force the native socket fallback | `true` |
 | `DB_PATH` | SQLite database path | `vulnscope_v2.sqlite` |
 | `VULNLOOKUP_API_BASE` | Vulnerability-Lookup API base | `https://vulnerability.circl.lu/api` |
 | `VULNLOOKUP_SIGHTINGS_URL` | Full URL of a private VL sightings endpoint to mirror sightings to — leave unset for local-only | — |
@@ -198,6 +227,17 @@ Vulnerability-Lookup, EPSS and CISA KEV need **no keys**.
 All actions require the `X-VulnScope-Token` header.
 
 ```bash
+# Nmap engine status
+curl "http://localhost:8080/?action=nmap-status" \
+     -H "X-VulnScope-Token: SECURE_SCAN_TOKEN_2024"
+
+# Nmap service + NSE vulnerability scan
+curl -X POST "http://localhost:8080/?action=nmap" \
+     -H "X-VulnScope-Token: SECURE_SCAN_TOKEN_2024" \
+     -d "target=example.com" \
+     -d "profile=service" \
+     -d "nse=1"
+
 # Full deep scan (quick profile)
 curl -X POST "http://localhost:8080/?action=deep" \
      -H "X-VulnScope-Token: SECURE_SCAN_TOKEN_2024" \
@@ -254,7 +294,8 @@ curl "http://localhost:8080/?action=report&format=sarif&target=example.com" \
 ```
 public/index.php      dashboard + single-URL API entry
 public/api.php        standalone JSON API entry
-public/api_router.php action router (scan, deep, spider, passive, active, cve, hazard, sightings, bundles, watchlists, proxy, contexts, policies, report…)
+public/api_router.php action router (nmap, scan, deep, spider, passive, active, cve, hazard, sightings, bundles, watchlists, proxy, contexts, policies, report…)
+src/NmapModule.php       real Nmap runner, XML/NSE parser, CPE helpers, socket fallback
 src/CrawlerModule.php    spider / technology / endpoint discovery
 src/PassiveScanModule.php ZAP-style passive rules (40 checks)
 src/ActiveScanModule.php  ZAP-style active rules (incl. JNDI, SSRF, XXE, NoSQL, LDAP, EL, JWT, 403-bypass)
@@ -273,7 +314,7 @@ src/Intel.php            NVD / CIRCL / OpenCVE / Shodan / Censys clients
 src/CveCorrelation.php   service → CVE correlation
 src/Scoring.php          severity, risk scoring, API status
 src/Http.php             HTTP helpers (curl_multi)
-src/TargetValidator.php  target validation + socket port scan
+src/TargetValidator.php  target validation + banner-based socket fallback
 config.php               environment-driven configuration
 bootstrap.php            session / error handling / DB bootstrap + migration
 schema.sql               SQLite schema (scans, caches, sightings, comments, bundles, watchlists, notifications, http_history, contexts, scan_policies)

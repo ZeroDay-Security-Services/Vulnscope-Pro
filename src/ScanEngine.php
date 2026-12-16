@@ -267,7 +267,17 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
 
     // ---- 1. Recon ------------------------------------------------------
     $reconStart = microtime(true);
-    $recon = ($opts['skip_recon'] ?? false) ? ['ports' => [], 'errors' => [], 'host' => $host, 'ip' => $ip] : vs_module1_recon($host, $ip);
+    $nmapProfile = $profileName === 'quick' ? 'fast' : 'service';
+    $nmapOpts = [
+        'profile'  => $nmapProfile,
+        'scripts'  => $profileName === 'quick' ? '' : vs_nmap_safe_scripts(),
+        'safe'     => true,
+        'fallback' => true,
+        'timeout'  => $profileName === 'quick' ? 120 : 240,
+    ];
+    $recon = ($opts['skip_recon'] ?? false)
+        ? ['ports' => [], 'errors' => [], 'host' => $host, 'ip' => $ip, 'nmap' => null]
+        : vs_module1_recon($host, $ip, $nmapOpts);
     $stages['recon'] = ['duration_ms' => (int)((microtime(true) - $reconStart) * 1000), 'ports' => count($recon['ports'] ?? [])];
 
     // ---- 2. Web surface ------------------------------------------------
@@ -316,12 +326,21 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
     // ---- 7. CVE intel --------------------------------------------------
     $intelStart = microtime(true);
     $cveFindings = [];
+    $nseFindings = [];
     $enrichedPorts = $recon['ports'] ?? [];
     $intelError = null;
+    $intelMeta = [];
     try {
-        [$cveFindings, $enrichedPorts] = vs_correlate_cves($recon['ports'] ?? [], $ip);
+        [$cveFindings, $enrichedPorts, $intelMeta] = vs_correlate_cves($recon['ports'] ?? [], $ip);
     } catch (Throwable $e) {
         $intelError = $e->getMessage();
+    }
+    // Findings confirmed directly by Nmap NSE vulnerability scripts.
+    try {
+        $nseFindings = !empty($recon['nmap']) ? vs_nse_findings($recon['nmap']) : [];
+        if ($nseFindings) { enrich_findings_intel($nseFindings); }
+    } catch (Throwable $e) {
+        $intelError = $intelError ?: ('NSE parse: ' . $e->getMessage());
     }
     // Vulnerability-Lookup metadata for the highest-signal CVEs.
     try {
@@ -329,7 +348,11 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
     } catch (Throwable $e) {
         $intelError = $intelError ?: $e->getMessage();
     }
-    $stages['intel'] = ['duration_ms' => (int)((microtime(true) - $intelStart) * 1000), 'cves' => count($cveFindings)];
+    $stages['intel'] = [
+        'duration_ms' => (int)((microtime(true) - $intelStart) * 1000),
+        'cves'        => count($cveFindings),
+        'nse'         => count($nseFindings),
+    ];
 
     // ---- 8. Merge + score ---------------------------------------------
     $findings = [];
@@ -343,6 +366,9 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
         $findings[] = $f;
     }
     foreach ($cveFindings as $f) {
+        $findings[] = $f;
+    }
+    foreach ($nseFindings as $f) {
         $findings[] = $f;
     }
     $findings = vs_normalize_findings($findings);
@@ -365,6 +391,7 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
         'findings'   => $findings,
         'modules'    => [
             'recon'   => $recon,
+            'nmap'    => $recon['nmap'] ?? null,
             'spider'  => $spider,
             'fuzz'    => $fuzz,
             'passive' => $passive,
@@ -390,8 +417,13 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
                 'medium' => count(array_filter($findings, fn($f) => ($f['confidence'] ?? '') === 'Medium')),
                 'low'    => count(array_filter($findings, fn($f) => ($f['confidence'] ?? '') === 'Low')),
             ],
-            'scan_engine'    => 'Deep Scan — Recon + Spider + Fuzz + Passive + Active + Intel + Hazard',
+            'scan_engine'    => 'Deep Scan — Nmap + Spider + Fuzz + Passive + Active + NSE + Intel + Hazard',
             'scan_profile'   => $profileName,
+            'nmap_engine'    => $recon['nmap']['engine'] ?? 'unavailable',
+            'nmap_version'   => $recon['nmap']['version'] ?? null,
+            'nmap_profile'   => $nmapProfile,
+            'nse_findings'   => count($nseFindings),
+            'cpe_lookups'    => $intelMeta['cpe_lookups'] ?? 0,
             'auth'           => $authMeta,
             'scan_policy'    => $policy['name'] ?? 'built-in default',
             'duration_ms'    => (int)((microtime(true) - $t0) * 1000),
@@ -425,6 +457,7 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
                     'technologies' => $spider['technologies'] ?? [],
                     'web_port'     => $webPort,
                     'base_url'     => $base,
+                    'nmap'         => $recon['nmap'] ?? null,
                 ]),
                 json_encode($findings, JSON_UNESCAPED_UNICODE),
             ]);

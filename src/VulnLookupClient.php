@@ -128,6 +128,46 @@ function vl_flat_list($value, array $keys = ['value', 'description', 'name', 'ur
     return array_values(array_unique($out));
 }
 
+/**
+ * Walk any supported Vulnerability-Lookup response shape and normalise every
+ * CVE record found. The API is not fully uniform: vendor/product search wraps
+ * records per feeder (`results.fkie_nvd[][]`), CPE search returns an object of
+ * feeder => records, and `last/*` returns a plain list. This adapter keeps the
+ * rest of the scanner independent of those differences.
+ */
+function vl_extract_records($data, int $limit = 50): array
+{
+    $limit = max(1, min(200, $limit));
+    $out = [];
+    $seen = [];
+
+    $walk = function ($node) use (&$walk, &$out, &$seen, $limit): void {
+        if (count($out) >= $limit || !is_array($node)) {
+            return;
+        }
+        $isRecord = isset($node['id']) || isset($node['cve_id']) || isset($node['cveMetadata']['cveId']);
+        if ($isRecord) {
+            $rec = vl_normalize($node);
+            if ($rec['id'] !== '' && !isset($seen[$rec['id']])) {
+                $seen[$rec['id']] = true;
+                $out[$rec['id']] = $rec;
+            }
+            return;
+        }
+        foreach ($node as $value) {
+            if (is_array($value)) {
+                $walk($value);
+            }
+            if (count($out) >= $limit) {
+                return;
+            }
+        }
+    };
+
+    $walk($data);
+    return array_values($out);
+}
+
 /** Recursively locate the first CVSS base score in a record tree. */
 function vl_find_cvss($node, int $depth = 0): array
 {
@@ -315,35 +355,45 @@ function vl_vendor_product(string $vendor, string $product, int $limit = 20): ar
 
     $data = vl_get(
         'vulnerability/search/' . rawurlencode($vendor) . '/' . rawurlencode($product) . '?per_page=' . max(1, min(50, $limit)),
-        21600
+        21600,
+        18
     );
     if (!is_array($data)) {
         return [];
     }
-    $items = $data['results'] ?? (isset($data[0]) ? $data : []);
-    if (!is_array($items)) {
-        return [];
-    }
 
     $out = [];
-    foreach (array_slice($items, 0, $limit) as $item) {
-        if (!is_array($item)) {
-            continue;
-        }
-        $rec = vl_normalize($item);
-        if ($rec['id'] !== '') {
-            $out[$rec['id']] = [
-                'id'       => $rec['id'],
-                'summary'  => $rec['summary'],
-                'cvss'     => $rec['cvss'],
-                'severity' => $rec['severity'],
-                'cwe'      => implode(', ', $rec['cwe']),
-                'published'=> $rec['published'],
-                'source'   => 'Vulnerability-Lookup',
-            ];
-        }
+    foreach (vl_extract_records($data, $limit) as $rec) {
+        $out[$rec['id']] = [
+            'id'       => $rec['id'],
+            'summary'  => $rec['summary'],
+            'cvss'     => $rec['cvss'],
+            'severity' => $rec['severity'],
+            'cwe'      => implode(', ', $rec['cwe']),
+            'published'=> $rec['published'],
+            'source'   => 'Vulnerability-Lookup',
+        ];
     }
     return array_values($out);
+}
+
+/**
+ * Version-aware CVE lookup by CPE 2.3. This is the authoritative path for
+ * service/technology fingerprinting: the API only returns records matched to
+ * the supplied CPE, so Apache 2.4.49 does not inherit CVEs for unrelated
+ * Apache products or versions.
+ */
+function vl_cpe_search(string $cpe, int $limit = 40): array
+{
+    $cpe = trim($cpe);
+    if (!preg_match('/^cpe:2\.3:[aho*]:/i', $cpe)) {
+        return [];
+    }
+    $data = vl_get('vulnerability/cpesearch/' . rawurlencode($cpe), 21600, 22);
+    if (!is_array($data)) {
+        return [];
+    }
+    return vl_extract_records($data, $limit);
 }
 
 /** Latest vulnerabilities (feeds the dashboard intel ticker). */
@@ -353,17 +403,7 @@ function vl_latest(int $limit = 10): array
     if (!is_array($data)) {
         return [];
     }
-    $items = $data['results'] ?? (isset($data[0]) ? $data : []);
-    $out = [];
-    foreach (array_slice($items, 0, $limit) as $item) {
-        if (is_array($item)) {
-            $rec = vl_normalize($item);
-            if ($rec['id'] !== '') {
-                $out[] = $rec;
-            }
-        }
-    }
-    return $out;
+    return array_slice(vl_extract_records($data, $limit), 0, $limit);
 }
 
 /** Recent advisories filtered by VL feeder source (nvd, github, pysec, cvelistv5, csaf_cisa…). */
@@ -371,21 +411,16 @@ function vl_recent_by_source(string $source = '', int $limit = 20, string $since
 {
     $limit = max(1, min(50, $limit));
     $source = preg_replace('/[^a-z0-9_-]/i', '', $source);
-    if ($source !== '') {
-        $path = 'vulnerability/last/' . $limit . '/' . $source . '';
-    } else {
-        $path = 'vulnerability/last/' . $limit;
-    }
+    // The VL API order is /last/{source}/{number}, not /last/{number}/{source}.
+    $path = $source !== ''
+        ? 'vulnerability/last/' . $source . '/' . $limit
+        : 'vulnerability/last/' . $limit;
     $data = vl_get($path, 900);
     if (!is_array($data)) {
         return [];
     }
-    $items = $data['results'] ?? (isset($data[0]) ? $data : []);
     $out = [];
-    foreach (array_slice($items, 0, $limit) as $item) {
-        if (!is_array($item)) continue;
-        $rec = vl_normalize($item);
-        if ($rec['id'] === '') continue;
+    foreach (vl_extract_records($data, $limit) as $rec) {
         if ($since !== '' && ($rec['published'] ?? '') < $since) continue;
         // Feeder provenance for the feed UI.
         $rec['feeder'] = $source !== '' ? $source : 'recent';
