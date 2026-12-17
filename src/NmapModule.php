@@ -640,7 +640,15 @@ function vs_nmap_scan(string $target, array $opts = []): array
 
     // Build the command as an argv array. No shell is involved on the
     // proc_open() path, so validated targets cannot inject commands.
+    //
+    // Nmap automatically falls back to a TCP connect scan when it is not root,
+    // but make that explicit when the PHP process is demonstrably unprivileged
+    // (Docker/Render run Apache as www-data). OS detection is root-only.
+    $unprivileged = function_exists('posix_geteuid') && posix_geteuid() !== 0;
     $args = [$binary, '-Pn', '-T4', '--reason'];
+    if ($unprivileged) {
+        $args[] = '-sT';
+    }
     if ($profile === 'fast') {
         $args[] = '-sV';
         $args[] = '--version-intensity';
@@ -675,8 +683,12 @@ function vs_nmap_scan(string $target, array $opts = []): array
         $args[] = $profile === 'vuln' ? '45s' : '30s';
     }
     if (!empty($opts['os'])) {
-        $args[] = '-O';
-        $args[] = '--osscan-limit';
+        if ($unprivileged) {
+            $result['warnings'][] = 'OS detection skipped because Nmap is running unprivileged.';
+        } else {
+            $args[] = '-O';
+            $args[] = '--osscan-limit';
+        }
     }
     $args[] = '-oX';
     $args[] = '-';
@@ -686,16 +698,25 @@ function vs_nmap_scan(string $target, array $opts = []): array
     $run = vs_proc_run($args, $timeout + 15);
 
     // The Docker image runs Apache as www-data. Unprivileged Nmap can still do
-    // service detection, but not its default SYN scan. Retry with a TCP connect
-    // scan when the kernel rejects raw sockets.
+    // service detection, but not its default SYN scan or OS detection. Retry
+    // with a TCP connect scan and without -O when the kernel rejects raw
+    // sockets (for example when CAP_NET_RAW is outside the bounding set).
     if (!$run['ok'] && strpos($run['stdout'], '<nmaprun') === false
         && preg_match('/operation not permitted|root privileges|raw sockets|permission denied/i', $run['stderr'])) {
-        $retry = $args;
+        $retry = [];
+        foreach ($args as $arg) {
+            if ($arg === '-O' || $arg === '--osscan-limit') {
+                continue;
+            }
+            $retry[] = $arg;
+        }
         array_pop($retry);          // target (must remain last)
-        $retry[] = '-sT';
+        if (!in_array('-sT', $retry, true)) {
+            $retry[] = '-sT';
+        }
         $retry[] = $target;
         $result['command'] = $retry;
-        $result['warnings'][] = 'Raw-socket scan unavailable; retried with a TCP connect scan (-sT).';
+        $result['warnings'][] = 'Raw-socket/OS detection unavailable; retried with a TCP connect scan (-sT) without OS detection.';
         $run = vs_proc_run($retry, $timeout + 15);
     }
     $result['exit_code'] = $run['code'];

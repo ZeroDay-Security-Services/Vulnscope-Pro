@@ -11,7 +11,7 @@
 #   Passive      — ZAP-style rules: headers, cookies, CORS, disclosure
 #   Active       — ZAP-style rules: SQLi, XSS, LFI, redirect, CRLF, SSTI, IDOR
 #   Intel        — NVD CPE / Vulnerability-Lookup / EPSS / CISA KEV correlation
-#   Report       — JSON, SARIF 2.1.0 and standalone HTML exports
+#   Report      — JSON, SARIF 2.1.0, standalone HTML and branded PDF exports
 # Nmap is installed in the image and used by recon, the CVE scanner and the
 # deep-scan pipeline. The socket fallback exists for non-Docker deployments.
 # ============================================================

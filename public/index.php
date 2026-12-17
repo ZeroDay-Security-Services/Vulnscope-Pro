@@ -124,6 +124,9 @@ body{background:var(--bg-root);color:var(--t1);font-family:var(--font);overflow-
 .res-hdr-title::before{content:"";width:3px;height:14px;background:linear-gradient(var(--accent),var(--accent2));border-radius:2px;flex-shrink:0;display:inline-block}
 .exp-btn{display:flex;align-items:center;gap:6px;padding:7px 13px;background:transparent;border:1px solid var(--border2);border-radius:var(--r8);color:var(--t2);font-size:11px;font-weight:600;cursor:pointer;transition:var(--ease)}
 .exp-btn:hover{border-color:var(--accent-border);color:var(--accent);background:var(--accent-glow)}
+.res-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pdf-btn{border-color:rgba(239,68,68,.35);color:#f87171}
+.pdf-btn:hover{border-color:rgba(239,68,68,.65);color:#fca5a5;background:rgba(239,68,68,.08)}
 .risk-badge{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:10px;font-weight:700;padding:4px 10px;border-radius:6px;text-transform:uppercase;letter-spacing:.08em}
 .risk-badge.r-critical{background:rgba(239,68,68,.12);color:var(--danger);border:1px solid var(--danger-border)}
 .risk-badge.r-high{background:rgba(249,115,22,.1);color:var(--warn);border:1px solid rgba(249,115,22,.25)}
@@ -669,12 +672,16 @@ foreach ($_alist as $_ak => $_al):
           <div class="res-hdr-title">Scan Results</div>
           <span id="riskBadge" class="risk-badge r-info" style="display:none"></span>
         </div>
-        <div class="exp-menu" id="expMenu">
-          <button class="exp-btn" onclick="toggleExport(event)"><i class="fas fa-file-export"></i>Export Report <i class="fas fa-chevron-down" style="font-size:8px"></i></button>
-          <div class="exp-drop" id="expDrop">
-            <button class="exp-item" onclick="exportReport()"><i class="fas fa-code"></i>JSON (raw envelope)</button>
-            <button class="exp-item" onclick="exportSarif()"><i class="fas fa-brackets-curly"></i>SARIF 2.1.0</button>
-            <button class="exp-item" onclick="exportHtml()"><i class="fas fa-file-lines"></i>HTML report</button>
+        <div class="res-actions">
+          <button class="exp-btn pdf-btn" onclick="exportPdf(event)" title="Download a branded PDF assessment report"><i class="fas fa-file-pdf"></i>PDF Report</button>
+          <div class="exp-menu" id="expMenu">
+            <button class="exp-btn" onclick="toggleExport(event)"><i class="fas fa-file-export"></i>Export Report <i class="fas fa-chevron-down" style="font-size:8px"></i></button>
+            <div class="exp-drop" id="expDrop">
+              <button class="exp-item" onclick="exportPdf(event)"><i class="fas fa-file-pdf"></i>PDF report (branded)</button>
+              <button class="exp-item" onclick="exportReport()"><i class="fas fa-code"></i>JSON (raw envelope)</button>
+              <button class="exp-item" onclick="exportSarif()"><i class="fas fa-brackets-curly"></i>SARIF 2.1.0</button>
+              <button class="exp-item" onclick="exportHtml()"><i class="fas fa-file-lines"></i>HTML report</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1837,7 +1844,7 @@ async function loadHistory(){
     const r=await fetch('?action=history',{headers:{'X-VulnScope-Token':SCAN_TOKEN}});
     const j=await r.json();
     const h=j.history||[];
-    box.innerHTML=h.length?h.map(x=>'<div class="hist-row"><div class="hist-t">'+esc(x.target)+'<div class="hist-sub">'+esc(x.scan_type)+' · '+esc(x.timestamp)+' · '+x.findings+' findings</div></div>'+ratingChip(x.risk_score>=80?'Critical':x.risk_score>=60?'High':x.risk_score>=40?'Medium':'Low')+'<span class="rule-chip">'+x.risk_score+'/100</span><button class="hist-ok" onclick="openReport(\''+esc(String(x.target)).replace(/'/g,"\\'")+'\')"><i class="fas fa-file-lines"></i> Report</button></div>').join(''):'<div class="empty-s">No scans recorded yet. Run a Deep Scan to populate history.</div>';
+    box.innerHTML=h.length?h.map(x=>'<div class="hist-row"><div class="hist-t">'+esc(x.target)+'<div class="hist-sub">'+esc(x.scan_type)+' · '+esc(x.timestamp)+' · '+x.findings+' findings</div></div>'+ratingChip(x.risk_score>=80?'Critical':x.risk_score>=60?'High':x.risk_score>=40?'Medium':'Low')+'<span class="rule-chip">'+x.risk_score+'/100</span><button class="hist-ok" onclick="openReport(\''+esc(String(x.target)).replace(/'/g,"\\'")+'\')"><i class="fas fa-file-lines"></i> Report</button><button class="hist-ok" onclick="downloadPdfReport(\''+esc(String(x.target)).replace(/'/g,"\\'")+'\')"><i class="fas fa-file-pdf"></i> PDF</button></div>').join(''):'<div class="empty-s">No scans recorded yet. Run a Deep Scan to populate history.</div>';
   }catch(e){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'}
 }
 async function openReport(target){
@@ -1861,6 +1868,35 @@ async function exportHtml(){
   document.getElementById('expDrop').classList.remove('open');
   if(!_last)return showError('Run a scan first.');
   await openReport(_last.target||_last.summary?.target);
+}
+async function pdfReportBlob(target){
+  const r=await fetch('?action=report&format=pdf&target='+encodeURIComponent(target),{headers:{'X-VulnScope-Token':SCAN_TOKEN}});
+  if(!r.ok){
+    let msg='No stored scan found for '+target+'.';
+    try{const j=await r.json();if(j&&j.message)msg=j.message}catch(e){}
+    throw new Error(msg);
+  }
+  return await r.blob();
+}
+function saveBlob(blob,name){
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);a.download=name;
+  document.body.appendChild(a);a.click();document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+}
+async function downloadPdfReport(target){
+  try{
+    const blob=await pdfReportBlob(target);
+    saveBlob(blob,'vulnscope-'+String(target).replace(/[^a-zA-Z0-9.-]/g,'_')+'-'+new Date().toISOString().slice(0,10)+'.pdf');
+  }catch(e){showError(e.message||'PDF report download failed.')}
+}
+async function exportPdf(ev){
+  if(ev)ev.stopPropagation();
+  const drop=document.getElementById('expDrop');if(drop)drop.classList.remove('open');
+  if(!_last)return showError('Run a scan first.');
+  const target=_last.target||_last.summary?.target;
+  if(!target)return showError('Run a scan first.');
+  await downloadPdfReport(target);
 }
 
 /* ============================================================

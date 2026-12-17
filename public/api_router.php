@@ -87,6 +87,28 @@ if (isset($_GET['action'])) {
                 $dist[$key]++;
             }
 
+            /* ---- Persist so report exports work from Nmap-mode scans ---- */
+            if ($db) {
+                try {
+                    $stmt = $db->prepare(
+                        'INSERT INTO scans (target, ip_address, risk_score, nmap_output, intelligence_data, vulnerabilities)
+                         VALUES (?, ?, ?, ?, ?, ?)'
+                    );
+                    $stmt->execute([
+                        $host, $ip, $risk,
+                        substr(json_encode($scan['ports'] ?? []), 0, 65535),
+                        json_encode([
+                            'scan_type' => 'nmap',
+                            'nmap'      => $public,
+                            'web_port'  => (int)($scan['web_port'] ?? 0),
+                        ]),
+                        json_encode($findings, JSON_UNESCAPED_UNICODE),
+                    ]);
+                } catch (Throwable $e) {
+                    error_log('DB insert (nmap): ' . $e->getMessage());
+                }
+            }
+
             echo json_encode([
                 'success'   => true,
                 'scan_type' => 'nmap',
@@ -242,13 +264,13 @@ if (isset($_GET['action'])) {
                     );
                     $stmt->execute([
                         $host, $ip, $risk_score,
-                        substr(json_encode($public), 0, 65535),
+                        substr(json_encode($openPorts ?: ($scan['ports'] ?? [])), 0, 65535),
                         json_encode([
                             'scan_type' => 'scan',
                             'nmap'      => $public,
                             'intel'     => $intelMeta,
                         ]),
-                        json_encode($findings),
+                        json_encode($findings, JSON_UNESCAPED_UNICODE),
                     ]);
                     $cstmt = $db->prepare(
                         'INSERT OR REPLACE INTO scan_cache (ip_key, response_json, cached_at) VALUES (?, ?, ?)'
@@ -635,11 +657,19 @@ if (isset($_GET['action'])) {
             if (!$scan) throw new Exception('No stored scan found for that target.');
 
             $format = strtolower((string)($_GET['format'] ?? 'json'));
+            $safeName = preg_replace('/[^a-zA-Z0-9._-]+/', '_', (string)($scan['target'] ?? $target)) ?: 'report';
             if ($format === 'html') {
                 header('Content-Type: text/html; charset=utf-8');
                 echo vs_report_html($scan);
+            } elseif ($format === 'pdf') {
+                $pdf = vs_report_pdf($scan);
+                header('Content-Type: application/pdf');
+                header('Content-Disposition: attachment; filename="vulnscope-' . $safeName . '-' . date('Ymd') . '.pdf"');
+                header('Content-Length: ' . strlen($pdf));
+                header('Cache-Control: no-store, no-cache, must-revalidate');
+                echo $pdf;
             } elseif ($format === 'sarif') {
-                header('Content-Disposition: attachment; filename="vulnscope-' . preg_replace('/[^a-zA-Z0-9._-]/', '_', $target) . '.sarif.json"');
+                header('Content-Disposition: attachment; filename="vulnscope-' . $safeName . '.sarif.json"');
                 echo json_encode(vs_report_sarif($scan), JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
             } else {
                 echo json_encode(['success' => true] + $scan, JSON_UNESCAPED_UNICODE);

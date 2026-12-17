@@ -528,14 +528,25 @@ function vs_latest_scan(string $target): ?array
     }
     $intel = json_decode((string)$row['intelligence_data'], true) ?: [];
     $findings = json_decode((string)$row['vulnerabilities'], true) ?: [];
+    $ports = json_decode((string)$row['nmap_output'], true) ?: [];
+    if (isset($ports['ports']) && is_array($ports['ports'])) {
+        // Older CVE-intelligence scans stored the whole Nmap metadata envelope.
+        $ports = $ports['ports'];
+    }
+    $ports = array_values(array_filter(
+        is_array($ports) ? $ports : [],
+        static fn($port) => is_array($port) && isset($port['port'])
+    ));
+    $scanType = $intel['scan_type'] ?? (isset($intel['recon']) ? 'full' : 'legacy');
     return [
-        'target'     => $row['target'],
-        'ip'         => $row['ip_address'],
-        'risk_score' => (int)$row['risk_score'],
-        'timestamp'  => $row['timestamp'],
-        'scan_type'  => $intel['scan_type'] ?? 'legacy',
-        'findings'   => is_array($findings) ? $findings : [],
-        'ports'      => json_decode((string)$row['nmap_output'], true) ?: [],
+        'target'       => $row['target'],
+        'ip'           => $row['ip_address'],
+        'risk_score'   => (int)$row['risk_score'],
+        'timestamp'    => $row['timestamp'],
+        'scan_type'    => $scanType,
+        'findings'     => is_array($findings) ? $findings : [],
+        'ports'        => $ports,
+        'intelligence' => is_array($intel) ? $intel : [],
     ];
 }
 
@@ -613,69 +624,246 @@ function vs_report_sarif(array $scan): array
     ];
 }
 
-/** Self-contained HTML report (printable, no external assets). */
+/** Brand logo as a self-contained data URI for exported reports. */
+function vs_report_logo_data_uri(): string
+{
+    static $uri = null;
+    if ($uri !== null) {
+        return $uri;
+    }
+    $candidates = [
+        dirname(__DIR__) . '/public/logo-report.jpg' => 'image/jpeg',
+        dirname(__DIR__) . '/public/logo.png' => 'image/png',
+    ];
+    foreach ($candidates as $path => $mime) {
+        if (!is_file($path)) {
+            continue;
+        }
+        $data = @file_get_contents($path);
+        if (is_string($data) && $data !== '') {
+            return $uri = 'data:' . $mime . ';base64,' . base64_encode($data);
+        }
+    }
+    return $uri = '';
+}
+
+/** Self-contained, print-ready HTML report with the ZeroDay brand header. */
 function vs_report_html(array $scan): string
 {
-    $e = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
-    $findings = $scan['findings'] ?? [];
+    $e = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $findings = array_values(array_filter(
+        is_array($scan['findings'] ?? null) ? $scan['findings'] : [],
+        'is_array'
+    ));
+    $ports = array_values(array_filter(
+        is_array($scan['ports'] ?? null) ? $scan['ports'] : [],
+        static fn($port) => is_array($port) && isset($port['port'])
+    ));
     $counts = ['Critical' => 0, 'High' => 0, 'Medium' => 0, 'Low' => 0, 'Info' => 0];
-    foreach ($findings as $f) {
-        $s = $f['severity'] ?? 'Info';
-        $counts[$s] = ($counts[$s] ?? 0) + 1;
+    $severityOf = static function ($value): string {
+        $severity = ucfirst(strtolower(trim((string)$value)));
+        return in_array($severity, ['Critical', 'High', 'Medium', 'Low', 'Info'], true) ? $severity : 'Info';
+    };
+    foreach ($findings as $finding) {
+        $counts[$severityOf($finding['severity'] ?? 'Info')]++;
     }
-    $risk = (int)($scan['risk_score'] ?? 0);
 
-    $rows = '';
-    foreach ($findings as $f) {
-        $sev = $f['severity'] ?? 'Info';
-        $rows .= '<tr class="sev-' . $e(strtolower($sev)) . '">'
-            . '<td><span class="badge">' . $e($sev) . '</span></td>'
-            . '<td><strong>' . $e($f['id'] ?? '') . '</strong><div class="sub">' . $e($f['cwe'] ?? '') . '</div></td>'
-            . '<td>' . $e($f['summary'] ?? '') . '</td>'
-            . '<td class="mono">' . $e($f['affected_service'] ?? '') . '</td>'
-            . '<td class="mono">' . $e($f['confidence'] ?? '') . '</td>'
-            . '<td class="mono">' . ($f['cvss'] ? number_format((float)$f['cvss'], 1) : '—') . '</td>'
+    $risk = max(0, min(100, (int)($scan['risk_score'] ?? 0)));
+    if ($risk >= 80) {
+        [$riskLabel, $riskClass] = ['Critical risk', 'critical'];
+    } elseif ($risk >= 60) {
+        [$riskLabel, $riskClass] = ['High risk', 'high'];
+    } elseif ($risk >= 40) {
+        [$riskLabel, $riskClass] = ['Medium risk', 'medium'];
+    } elseif ($risk > 0) {
+        [$riskLabel, $riskClass] = ['Low risk', 'low'];
+    } else {
+        [$riskLabel, $riskClass] = ['Informational', 'info'];
+    }
+
+    $scanType = strtolower((string)($scan['scan_type'] ?? 'scan'));
+    $scanLabel = match ($scanType) {
+        'deep' => 'Deep assessment',
+        'nmap' => 'Nmap service scan',
+        'scan' => 'CVE intelligence scan',
+        'full' => 'Full pipeline scan',
+        default => ucfirst($scanType) . ' scan',
+    };
+    $intel = is_array($scan['intelligence'] ?? null) ? $scan['intelligence'] : [];
+    $nmap = $intel['nmap'] ?? ($intel['recon']['nmap'] ?? null);
+    $engine = 'VulnScope Pro';
+    if (is_array($nmap) && !empty($nmap['engine'])) {
+        $engine = strtolower((string)$nmap['engine']) === 'nmap'
+            ? 'Nmap' . (!empty($nmap['version']) ? ' ' . $nmap['version'] : '')
+            : ucfirst((string)$nmap['engine']);
+    }
+    $target = (string)($scan['target'] ?? 'Unknown target');
+    $ip = trim((string)($scan['ip'] ?? ''));
+    $timestamp = (string)($scan['timestamp'] ?? date('c'));
+    $generated = date('Y-m-d H:i');
+    $logo = vs_report_logo_data_uri();
+
+    $findingRows = '';
+    foreach ($findings as $finding) {
+        $severity = $severityOf($finding['severity'] ?? 'Info');
+        $affected = trim((string)($finding['affected_service'] ?? ''));
+        if ($affected === '') {
+            $affected = trim((string)($finding['url'] ?? ''));
+        }
+        if ($affected === '' && !empty($finding['port'])) {
+            $affected = 'port ' . $finding['port'];
+        }
+        if ($affected === '') {
+            $affected = '-';
+        }
+        $meta = implode(' &middot; ', array_map($e, array_values(array_filter([
+            trim((string)($finding['id'] ?? '')),
+            trim((string)($finding['cwe'] ?? '')),
+            trim((string)($finding['source'] ?? '')),
+        ], static fn($v) => $v !== ''))));
+        $cvss = (float)($finding['cvss'] ?? 0);
+        $confidence = $severityOf($finding['confidence'] ?? 'Medium');
+        $findingRows .= '<tr>'
+            . '<td><span class="badge ' . $e(strtolower($severity)) . '">' . $e($severity) . '</span></td>'
+            . '<td><div class="finding">' . $e($finding['summary'] ?? 'Security finding') . '</div>'
+            . ($meta !== '' ? '<div class="finding-meta">' . $meta . '</div>' : '') . '</td>'
+            . '<td class="mono">' . $e($affected) . '</td>'
+            . '<td class="center">' . ($cvss > 0 ? $e(number_format($cvss, 1)) : '-') . '</td>'
+            . '<td class="center">' . $e($confidence) . '</td>'
             . '</tr>';
     }
 
+    $serviceRows = '';
+    foreach ($ports as $port) {
+        $number = trim((string)($port['port'] ?? ''));
+        $protocol = trim((string)($port['protocol'] ?? 'tcp'));
+        $state = trim((string)($port['state'] ?? 'open'));
+        $service = trim((string)($port['service'] ?? 'unknown'));
+        $product = trim((string)($port['product'] ?? ''));
+        $version = trim((string)($port['version'] ?? ''));
+        $extra = trim((string)($port['extrainfo'] ?? ''));
+        $productText = trim($product . ($version !== '' ? ' ' . $version : '')) ?: $service;
+        if ($extra !== '') {
+            $productText .= (str_starts_with($extra, '(') ? ' ' : ' (')
+                . $extra . (str_ends_with($extra, ')') ? '' : ')');
+        }
+        $cpe = $port['cpe'] ?? [];
+        if (is_array($cpe)) {
+            $cpe = implode(', ', array_filter(array_map('strval', $cpe)));
+        }
+        $serviceRows .= '<tr>'
+            . '<td class="mono">' . $e($number . '/' . $protocol) . '</td>'
+            . '<td>' . $e(ucfirst($state)) . '</td>'
+            . '<td>' . $e($service) . '</td>'
+            . '<td>' . $e($productText) . '</td>'
+            . '<td class="mono">' . $e(trim((string)$cpe) !== '' ? (string)$cpe : '-') . '</td>'
+            . '</tr>';
+    }
+
+    $total = count($findings);
+    $summaryText = $total === 0
+        ? 'VulnScope Pro completed a ' . strtolower($scanLabel) . ' of ' . $target . ' on ' . $timestamp
+            . '. No findings were reported by the automated checks.'
+        : 'VulnScope Pro completed a ' . strtolower($scanLabel) . ' of ' . $target
+            . ($ip !== '' ? ' (' . $ip . ')' : '') . ' on ' . $timestamp
+            . '. The composite risk score is ' . $risk . '/100 (' . strtolower($riskLabel) . '). '
+            . 'The assessment identified ' . $total . ' finding' . ($total === 1 ? '' : 's')
+            . ', including ' . $counts['Critical'] . ' critical and ' . $counts['High'] . ' high severity issue'
+            . (($counts['Critical'] + $counts['High']) === 1 ? '' : 's') . '.';
+
     return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         . '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        . '<title>VulnScope Pro — ' . $e($scan['target'] ?? 'Report') . '</title>'
+        . '<title>VulnScope Pro Security Assessment - ' . $e($target) . '</title>'
         . '<style>'
-        . 'body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#0b1220;color:#e2e8f0}'
-        . '.wrap{max-width:1080px;margin:0 auto;padding:36px 24px}'
-        . 'h1{font-size:22px;margin:0 0 4px}h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:#7dd3fc;margin:28px 0 10px}'
-        . '.muted{color:#94a3b8;font-size:12px}'
-        . '.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:20px 0}'
-        . '.card{background:#111c30;border:1px solid #1e293b;border-radius:12px;padding:16px}'
-        . '.card .v{font-size:26px;font-weight:800;margin-top:6px}'
-        . '.crit{color:#ef4444}.high{color:#f97316}.med{color:#eab308}.low{color:#22d3ee}.info{color:#94a3b8}'
-        . 'table{width:100%;border-collapse:collapse;font-size:12px;background:#0f1a2c;border-radius:10px;overflow:hidden}'
-        . 'th{text-align:left;padding:10px;background:#152238;font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#93c5fd}'
-        . 'td{padding:10px;border-top:1px solid #1e293b;vertical-align:top}'
-        . '.badge{display:inline-block;padding:2px 7px;border-radius:5px;font-size:10px;font-weight:700;text-transform:uppercase}'
-        . 'tr.sev-critical .badge{background:rgba(239,68,68,.16);color:#f87171}'
-        . 'tr.sev-high .badge{background:rgba(249,115,22,.16);color:#fb923c}'
-        . 'tr.sev-medium .badge{background:rgba(234,179,8,.16);color:#facc15}'
-        . 'tr.sev-low .badge{background:rgba(34,211,238,.12);color:#67e8f9}'
-        . 'tr.sev-info .badge{background:rgba(148,163,184,.14);color:#cbd5e1}'
-        . '.sub{font-size:10px;color:#64748b}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;word-break:break-all}'
-        . 'footer{margin-top:32px;font-size:10px;color:#475569}'
-        . '@media print{body{background:#fff;color:#111}.card,table{background:#fff;border-color:#ddd}th{background:#eee;color:#111}td{border-color:#eee}}'
-        . '</style></head><body><div class="wrap">'
-        . '<h1>VulnScope Pro — Security Assessment</h1>'
-        . '<div class="muted">Target: ' . $e($scan['target'] ?? '') . ' &middot; IP: ' . $e($scan['ip'] ?? '') . ' &middot; ' . $e($scan['timestamp'] ?? date('c')) . ' &middot; ' . $e($scan['scan_type'] ?? 'scan') . '</div>'
-        . '<div class="cards">'
-        . '<div class="card"><div class="muted">Risk Score</div><div class="v ' . ($risk >= 80 ? 'crit' : ($risk >= 60 ? 'high' : ($risk >= 40 ? 'med' : 'low'))) . '">' . $risk . '/100</div></div>'
-        . '<div class="card"><div class="muted">Findings</div><div class="v">' . count($findings) . '</div></div>'
-        . '<div class="card"><div class="muted">Critical</div><div class="v crit">' . $counts['Critical'] . '</div></div>'
-        . '<div class="card"><div class="muted">High</div><div class="v high">' . $counts['High'] . '</div></div>'
-        . '<div class="card"><div class="muted">Medium</div><div class="v med">' . $counts['Medium'] . '</div></div>'
-        . '<div class="card"><div class="muted">Low / Info</div><div class="v low">' . ($counts['Low'] + $counts['Info']) . '</div></div>'
+        . ':root{--navy:#000B1D;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--cyan:#06b6d4}'
+        . '*{box-sizing:border-box}'
+        . 'body{margin:0;background:#eef2f7;color:var(--ink);font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
+        . '.page{max-width:1040px;margin:24px auto;background:#fff;box-shadow:0 18px 60px rgba(15,23,42,.12);overflow:hidden}'
+        . '.report-head{display:flex;align-items:center;gap:24px;padding:26px 34px;background:var(--navy);color:#f8fafc;position:relative}'
+        . '.report-head::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:linear-gradient(90deg,#22d3ee,#3b82f6)}'
+        . '.report-logo{width:92px;height:92px;object-fit:contain;border-radius:6px;flex-shrink:0}'
+        . '.kicker{font-size:10px;letter-spacing:.18em;color:#22d3ee;font-weight:800;text-transform:uppercase}'
+        . '.report-head h1{margin:7px 0 6px;font-size:28px;line-height:1.15;font-weight:800}'
+        . '.report-sub{margin:0;color:#e2e8f0;font-size:14px}'
+        . '.report-meta{margin:5px 0 0;color:#94a3b8;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}'
+        . '.head-meta{margin-left:auto;text-align:right;font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:#94a3b8;flex-shrink:0}'
+        . '.head-meta strong{display:block;margin:4px 0 8px;color:#e2e8f0;font-size:11px;letter-spacing:0;text-transform:none}'
+        . '.report-body{padding:30px 34px 36px}'
+        . '.section-title{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:26px 0 12px;padding-bottom:7px;border-bottom:1px solid var(--line);font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#0e7490}'
+        . '.section-title:first-child{margin-top:0}.section-title span:last-child{color:var(--muted);font-size:9px;letter-spacing:.08em}'
+        . '.overview{display:grid;grid-template-columns:190px 1fr;border:1px solid var(--line);border-radius:12px;background:#f8fafc;overflow:hidden}'
+        . '.risk-box{padding:20px;border-right:1px solid var(--line)}'
+        . '.risk-label{font-size:9px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}'
+        . '.risk-score{font-size:44px;font-weight:800;line-height:1;margin-top:8px}.risk-score span{font-size:13px;color:var(--muted);font-weight:600}'
+        . '.risk-score.critical{color:#b91c1c}.risk-score.high{color:#c2410c}.risk-score.medium{color:#a16207}.risk-score.low{color:#0e7490}.risk-score.info{color:#475569}'
+        . '.risk-pill{display:inline-block;margin-top:10px;padding:4px 9px;border-radius:999px;font-size:9px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}'
+        . '.risk-pill.critical{background:#fee2e2;color:#b91c1c}.risk-pill.high{background:#ffedd5;color:#c2410c}.risk-pill.medium{background:#fef9c3;color:#a16207}.risk-pill.low{background:#cffafe;color:#0e7490}.risk-pill.info{background:#f1f5f9;color:#475569}'
+        . '.risk-total{margin-top:12px;font-size:10px;color:var(--muted)}'
+        . '.facts{display:grid;grid-template-columns:1fr 1fr;gap:12px 22px;padding:18px 22px;align-content:center}'
+        . '.fact dt{font-size:9px;font-weight:800;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}'
+        . '.fact dd{margin:3px 0 0;font-size:12px;font-weight:600;word-break:break-word}'
+        . '.sev-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:14px}'
+        . '.sev-card{border:1px solid var(--line);border-radius:10px;background:#f8fafc;padding:12px 14px}'
+        . '.sev-card .lbl{font-size:9px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}'
+        . '.sev-card .num{font-size:26px;font-weight:800;margin-top:4px}.sev-card .bar{height:3px;width:28px;border-radius:2px;margin-top:9px}'
+        . '.c-critical{color:#dc2626}.c-high{color:#ea580c}.c-medium{color:#ca8a04}.c-low{color:#0891b2}.c-info{color:#64748b}'
+        . '.b-critical{background:#dc2626}.b-high{background:#ea580c}.b-medium{background:#ca8a04}.b-low{background:#0891b2}.b-info{background:#64748b}'
+        . '.summary{font-size:12.5px;line-height:1.65;color:#334155;margin:16px 0 0}'
+        . '.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px}'
+        . 'table{width:100%;border-collapse:collapse;font-size:11.5px}'
+        . 'thead th{background:#0b1628;color:#cbd5e1;text-align:left;padding:9px 10px;font-size:9px;letter-spacing:.1em;text-transform:uppercase;white-space:nowrap}'
+        . 'tbody td{padding:10px;border-top:1px solid var(--line);vertical-align:top}tbody tr:nth-child(even){background:#f8fafc}'
+        . '.badge{display:inline-block;padding:3px 7px;border-radius:4px;font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}'
+        . '.badge.critical{background:#fee2e2;color:#b91c1c}.badge.high{background:#ffedd5;color:#c2410c}.badge.medium{background:#fef9c3;color:#a16207}.badge.low{background:#cffafe;color:#0e7490}.badge.info{background:#f1f5f9;color:#475569}'
+        . '.finding{font-weight:600;color:#0f172a;line-height:1.4}.finding-meta{font-size:9.5px;color:var(--muted);margin-top:3px;word-break:break-word}'
+        . '.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;word-break:break-all;color:#475569}'
+        . '.center{text-align:center}.empty{padding:18px;color:var(--muted);font-size:12px}'
+        . '.notes{margin-top:24px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:#f8fafc;font-size:10.5px;line-height:1.6;color:#475569}'
+        . '.report-foot{display:flex;justify-content:space-between;gap:12px;padding:16px 34px 24px;border-top:1px solid var(--line);font-size:10px;color:var(--muted)}'
+        . '@media(max-width:720px){.report-head{padding:20px;gap:16px;align-items:flex-start}.report-logo{width:64px;height:64px}.report-head h1{font-size:20px}.report-sub{font-size:12px}.head-meta{display:none}.report-body{padding:20px}.overview{grid-template-columns:1fr}.risk-box{border-right:none;border-bottom:1px solid var(--line)}.facts{grid-template-columns:1fr}.sev-grid{grid-template-columns:repeat(2,1fr)}.report-foot{flex-direction:column;padding:14px 20px 20px}}'
+        . '@media print{body{background:#fff}.page{margin:0;max-width:none;box-shadow:none}.report-head{background:#000B1D!important}.sev-grid{grid-template-columns:repeat(5,1fr)}.table-wrap{overflow:visible}tr{page-break-inside:avoid}.report-foot{page-break-inside:avoid}}'
+        . '</style></head><body><main class="page">'
+        . '<header class="report-head">'
+        . ($logo !== '' ? '<img class="report-logo" src="' . $logo . '" alt="ZeroDay Security Services">' : '')
+        . '<div class="head-copy"><div class="kicker">ZeroDay Security Services &nbsp;/&nbsp; VulnScope Pro</div>'
+        . '<h1>Vulnerability Assessment Report</h1>'
+        . '<p class="report-sub">Target: ' . $e($target) . '</p>'
+        . '<p class="report-meta">' . ($ip !== '' ? 'IP ' . $e($ip) . ' &middot; ' : '') . $e($scanLabel) . ' &middot; ' . $e($timestamp) . '</p>'
         . '</div>'
-        . '<h2>Findings</h2>'
-        . '<table><thead><tr><th>Severity</th><th>ID / CWE</th><th>Finding</th><th>Affected</th><th>Confidence</th><th>CVSS</th></tr></thead>'
-        . '<tbody>' . ($rows ?: '<tr><td colspan="6">No findings.</td></tr>') . '</tbody></table>'
-        . '<footer>Generated by VulnScope Pro. Validate findings before remediation; automated results can contain false positives.</footer>'
-        . '</div></body></html>';
+        . '<div class="head-meta">Report generated<strong>' . $e($generated) . '</strong>Engine<strong>' . $e($engine) . '</strong></div>'
+        . '</header>'
+        . '<div class="report-body">'
+        . '<div class="section-title"><span>Assessment Overview</span><span>' . $e($scanLabel) . '</span></div>'
+        . '<section class="overview">'
+        . '<div class="risk-box"><div class="risk-label">Composite Risk Score</div>'
+        . '<div class="risk-score ' . $e($riskClass) . '">' . $risk . '<span>/100</span></div>'
+        . '<span class="risk-pill ' . $e($riskClass) . '">' . $e($riskLabel) . '</span>'
+        . '<div class="risk-total">' . $total . ' finding' . ($total === 1 ? '' : 's') . ' reported</div></div>'
+        . '<dl class="facts">'
+        . '<div class="fact"><dt>Target</dt><dd>' . $e($target) . '</dd></div>'
+        . '<div class="fact"><dt>IP Address</dt><dd>' . $e($ip !== '' ? $ip : 'n/a') . '</dd></div>'
+        . '<div class="fact"><dt>Scan Type</dt><dd>' . $e($scanLabel) . '</dd></div>'
+        . '<div class="fact"><dt>Engine</dt><dd>' . $e($engine) . '</dd></div>'
+        . '<div class="fact"><dt>Scanned</dt><dd>' . $e($timestamp) . '</dd></div>'
+        . '<div class="fact"><dt>Generated</dt><dd>' . $e($generated) . '</dd></div>'
+        . '</dl></section>'
+        . '<section class="sev-grid">'
+        . '<div class="sev-card"><div class="lbl">Critical</div><div class="num c-critical">' . $counts['Critical'] . '</div><div class="bar b-critical"></div></div>'
+        . '<div class="sev-card"><div class="lbl">High</div><div class="num c-high">' . $counts['High'] . '</div><div class="bar b-high"></div></div>'
+        . '<div class="sev-card"><div class="lbl">Medium</div><div class="num c-medium">' . $counts['Medium'] . '</div><div class="bar b-medium"></div></div>'
+        . '<div class="sev-card"><div class="lbl">Low</div><div class="num c-low">' . $counts['Low'] . '</div><div class="bar b-low"></div></div>'
+        . '<div class="sev-card"><div class="lbl">Info</div><div class="num c-info">' . $counts['Info'] . '</div><div class="bar b-info"></div></div>'
+        . '</section>'
+        . '<p class="summary">' . $e($summaryText) . '</p>'
+        . ($ports ? '<div class="section-title"><span>Open Services</span><span>' . count($ports) . ' detected</span></div>'
+            . '<div class="table-wrap"><table><thead><tr><th>Port</th><th>State</th><th>Service</th><th>Product / Version</th><th>CPE</th></tr></thead><tbody>'
+            . $serviceRows . '</tbody></table></div>' : '')
+        . '<div class="section-title"><span>Findings</span><span>' . $total . ' total</span></div>'
+        . ($total > 0
+            ? '<div class="table-wrap"><table><thead><tr><th>Severity</th><th>Finding</th><th>Affected</th><th>CVSS</th><th>Confidence</th></tr></thead><tbody>' . $findingRows . '</tbody></table></div>'
+            : '<div class="table-wrap"><div class="empty">No findings were reported for this assessment.</div></div>')
+        . '<div class="notes">This report was generated automatically by VulnScope Pro. Findings are based on the checks configured for this assessment and should be validated before remediation; automated scanners can produce false positives. Only scan systems you own or are explicitly authorised to assess.</div>'
+        . '</div>'
+        . '<footer class="report-foot"><span>ZeroDay Security Services &nbsp;|&nbsp; VulnScope Pro &nbsp;|&nbsp; ' . $e($generated) . '</span><span>&copy; ' . date('Y') . ' ZeroDay Security Services. All rights reserved.</span></footer>'
+        . '</main></body></html>';
 }

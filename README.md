@@ -34,7 +34,7 @@ It combines these capabilities in one dashboard:
 | **Recon / Fuzz / Payloads** | `?action=recon` `fuzz` `payloads` | Individual modules. |
 | **Intel Lookup** | `?action=cve` | CVE detail, keyword search, or `vendor:product` search with CVSS, CWE, EPSS and KEV. |
 | **History** | `?action=history` | Recent stored scans. |
-| **Report** | `?action=report&format=json\|sarif\|html` | JSON, SARIF 2.1.0 or standalone HTML report from the latest stored scan. |
+| **Report** | `?action=report&format=json\|sarif\|html\|pdf` | JSON, SARIF 2.1.0, standalone HTML or branded PDF report from the latest stored scan. The PDF/HTML reports use the ZeroDay Security Services logo and a clean print-ready layout. |
 
 ### Scan profiles
 
@@ -189,7 +189,7 @@ curl -H "X-VulnScope-Token: change-me" "http://localhost:8080/?action=nmap-statu
 
 The SQLite history DB lives outside the webroot at `/var/www/vulnscope_v2.sqlite`. Persist it with `-v vulnscope_data:/var/www`.
 
-> If your container runtime drops `NET_RAW`/`NET_ADMIN`, Nmap automatically retries with a TCP connect scan (`-sT`). OS detection (`os=1`) then reports a warning instead of failing the scan.
+> If your container runtime drops `NET_RAW`/`NET_ADMIN`, the entrypoint probes Nmap at startup and strips its file capability (or installs a capability-free copy at `/usr/local/bin/nmap` when the runtime also blocks `setcap`). Nmap then automatically retries with a TCP connect scan (`-sT`), and OS detection (`os=1`) reports a warning instead of failing the scan.
 
 ### PHP built-in server
 
@@ -287,6 +287,10 @@ curl -X POST "http://localhost:8080/?action=proxy" \
 # SARIF report for CI
 curl "http://localhost:8080/?action=report&format=sarif&target=example.com" \
      -H "X-VulnScope-Token: SECURE_SCAN_TOKEN_2024" -o report.sarif.json
+
+# Branded PDF report (ZeroDay Security Services logo, clean A4 layout)
+curl "http://localhost:8080/?action=report&format=pdf&target=example.com" \
+     -H "X-VulnScope-Token: SECURE_SCAN_TOKEN_2024" -o vulnscope-report.pdf
 ```
 
 ---
