@@ -640,23 +640,6 @@ foreach ($_alist as $_ak => $_al):
           </select>
           <button type="submit" id="btn"><i class="fas fa-shield-virus"></i>Launch Assessment</button>
         </div>
-        <div class="scan-opts" id="deepOpts">
-          <span class="opt-lbl">Scan profile</span>
-          <div class="seg" id="profileSeg" role="group" aria-label="Scan profile">
-            <button type="button" class="seg-btn" data-profile="quick">Quick</button>
-            <button type="button" class="seg-btn active" data-profile="balanced">Balanced</button>
-            <button type="button" class="seg-btn" data-profile="deep">Deep</button>
-          </div>
-          <label class="chk"><input type="checkbox" id="safeMode">Safe mode (no time-based checks)</label>
-          <label class="chk"><input type="checkbox" id="skipFuzz">Skip directory fuzzing</label>
-          <span class="opt-sep"></span>
-          <select id="scanCtx" class="opt-sel" aria-label="Auth context"><option value="">Context: none</option></select>
-          <select id="scanPolicy" class="opt-sel" aria-label="Scan policy"><option value="default">Policy: default</option></select>
-        </div>
-        <div class="auth-row">
-          <span class="auth-lbl"><i class="fas fa-key"></i>Session Cookie (optional)</span>
-          <input type="text" id="authCookie" class="auth-inp" placeholder="PHPSESSID=abc123; security=low   &mdash; for authenticated scans" autocomplete="off" spellcheck="false">
-        </div>
       </form>
       <div id="loader">
         <div class="ld-spin"></div>
@@ -1083,8 +1066,6 @@ function vsFriendlyError(e,fallback){
 function hideError(){document.getElementById('error-toast').classList.remove('show')}
 function ctr(el,to,dur=900){const s=performance.now(),f=parseInt(el.innerText)||0;(function run(n){const p=Math.min((n-s)/dur,1),e=1-Math.pow(1-p,3);el.innerText=Math.round(f+(to-f)*e);if(p<1)requestAnimationFrame(run)})(s)}
 const LDR_MSGS=['Resolving target & DNS...','Recon: enumerating ports and services...','Spider: mapping routes, forms and API endpoints...','Fuzzing sensitive paths and backups...','Passive rules: headers, cookies, CORS, disclosure...','Active rules: injection, traversal, redirect, SSRF, XXE, JWT...','Correlating NVD / VulnLookup / EPSS / KEV...','Computing exploit hazard (EPSS × KEV × controls)...','Scoring and compiling findings...'];
-const PROFILES={quick:{max_pages:8,max_requests:45},balanced:{max_pages:20,max_requests:100},deep:{max_pages:35,max_requests:180}};
-let _profile='balanced';
 let _lm=0,_lt=null;
 function startLdr(){_lm=0;updLdr();_lt=setInterval(updLdr,2600)}
 function updLdr(){const el=document.getElementById('ldtxt');if(el)el.innerHTML='<i class="fas fa-circle-notch fa-spin" style="margin-right:6px"></i>'+LDR_MSGS[_lm%LDR_MSGS.length];_lm++}
@@ -1120,24 +1101,6 @@ function _vsReset(){
 }
 function toggleExport(ev){if(ev)ev.stopPropagation();document.getElementById('expDrop').classList.toggle('open')}
 document.addEventListener('click',()=>document.getElementById('expDrop')?.classList.remove('open'));
-function syncScanOpts(){
-  const mode=document.getElementById('scanMode').value;
-  const show=mode==='deep'||mode==='nmap';
-  const deepOnly=mode==='deep';
-  document.getElementById('deepOpts').style.display=show?'flex':'none';
-  const sf=document.getElementById('skipFuzz')?.closest('label');
-  if(sf)sf.style.display=deepOnly?'':'none';
-  document.getElementById('scanCtx').style.display=deepOnly?'':'none';
-  document.getElementById('scanPolicy').style.display=deepOnly?'':'none';
-  const sep=document.querySelector('#deepOpts .opt-sep');
-  if(sep)sep.style.display=deepOnly?'':'none';
-}
-document.getElementById('scanMode').addEventListener('change',syncScanOpts);
-syncScanOpts();
-document.querySelectorAll('#profileSeg .seg-btn').forEach(b=>b.addEventListener('click',()=>{
-  document.querySelectorAll('#profileSeg .seg-btn').forEach(x=>x.classList.remove('active'));
-  b.classList.add('active');_profile=b.dataset.profile;
-}));
 function toPanel(id){closeSB();const p=document.getElementById(id),r=document.getElementById('results');if(p&&r&&r.style.display!=='none'&&p.classList.contains('show')){setTimeout(()=>p.scrollIntoView({behavior:'smooth'}),260)}else{noScanYet()}}
 function _vsPill(code){const c=parseInt(code)||0;let cls='st-err';if(c>=200&&c<300)cls='st-200';else if(c>=300&&c<400)cls='st-3xx';else if(c===403)cls='st-403';else if(c===404)cls='st-404';return `<span class="st-pill ${cls}">${c||'ERR'}</span>`}
 function renderRecon(rc){
@@ -1260,17 +1223,12 @@ document.getElementById('scanForm').onsubmit=async(e)=>{
   document.getElementById('riskBadge').style.display='none';
   _vsReset();
   const fd=new FormData();fd.append('target',t);
-  const ck=document.getElementById('authCookie').value.trim();if(ck)fd.append('cookie',ck);
-  const safe=document.getElementById('safeMode').checked?'1':'0';
-  fd.append('safe',safe);
+  fd.append('safe','0');
   if(mode==='deep'){
-    fd.append('profile',_profile);
-    if(document.getElementById('skipFuzz').checked)fd.append('skip_fuzz','1');
-    const cx=document.getElementById('scanCtx').value;if(cx)fd.append('context_id',cx);
-    const pl=document.getElementById('scanPolicy').value;if(pl&&pl!=='default')fd.append('policy',pl);
+    fd.append('profile','balanced');
   }
   if(mode==='nmap'){
-    fd.append('profile',_profile==='quick'?'fast':(_profile==='deep'?'vuln':'service'));
+    fd.append('profile','service');
     fd.append('nse','1');
   }
   try{
@@ -2218,12 +2176,13 @@ async function loadCtx(){
       const dots={none:'#64748b','auto-cookie':'#22c55e',basic:'#22d3ee'};
       return '<div class="ctx-row"><span class="wmark-dot" style="background:'+(dots[c.auth_type]||'#64748b')+'"></span><span class="ctx-name">'+esc(c.name)+'</span><span class="ctx-meta">'+esc(c.auth_type)+' · '+esc(c.scope||'no scope')+(c.auth_type==='auto-cookie'?' · '+esc(c.auth_url||''):'')+'</span>'
       +'<button class="vs-ghost" style="padding:4px 9px" onclick="testCtx('+c.id+',this)"><i class="fas fa-vial"></i></button><button class="vs-ghost" style="padding:4px 9px" onclick="delCtx('+c.id+')"><i class="fas fa-trash"></i></button></div>';
-    }).join('')+'</div>':'<div class="empty-s" style="padding:14px 18px">No contexts saved yet — sessions fall back to the cookie field in the scan form.</div>';
+    }).join('')+'</div>':'<div class="empty-s" style="padding:14px 18px">No contexts saved yet.</div>';
     refreshCtxSelect(rows);
   }catch(e){box.innerHTML='<div class="empty-s" style="padding:14px 18px">'+esc(vsFriendlyError(e))+'</div>'}
 }
 function refreshCtxSelect(rows){
   const sel=document.getElementById('scanCtx');
+  if(!sel)return;
   const cur=sel.value;
   while(sel.options.length>1)sel.remove(1);
   (rows||[]).forEach(c=>{const o=document.createElement('option');o.value=c.id;o.textContent='Context: '+c.name+' ('+c.auth_type+')';sel.appendChild(o)});
@@ -2285,6 +2244,7 @@ async function loadPolicies(){
 }
 function refreshPolicySelect(rows){
   const sel=document.getElementById('scanPolicy');
+  if(!sel)return;
   const cur=sel.value;
   while(sel.options.length>1)sel.remove(1);
   rows.forEach(p=>{const o=document.createElement('option');o.value=p.id;o.textContent='Policy: '+p.name+(p.is_default?' ★':'');sel.appendChild(o)});
@@ -2313,8 +2273,6 @@ async function delPolicy(id){
   const sel=document.getElementById('sighKind');
   SIGHT_KINDS.forEach(([v,l])=>{const o=document.createElement('option');o.value=v;o.textContent='Sighting: '+l;sel.appendChild(o)});
 })();
-(async()=>{try{const j=await vsApi('contexts');refreshCtxSelect(j.contexts||[])}catch(e){/* sidebar still console-first */}})();
-(async()=>{try{const j=await vsApi('policies');refreshPolicySelect(j.policies||[])}catch(e){}})();
 (async()=>{
   try{
     const j=await vsApi('nmap-status'),n=j.nmap||{},b=document.getElementById('engineBadge');
