@@ -988,7 +988,7 @@ function vs_nmap_scan(string $target, array $opts = []): array
         $args[] = '--script';
         $args[] = $scripts;
         $args[] = '--script-timeout';
-        $args[] = $profile === 'vuln' ? '20s' : '30s';
+        $args[] = $profile === 'vuln' ? '10s' : '15s';
     }
     if (!empty($opts['os'])) {
         if ($unprivileged) {
@@ -1107,9 +1107,20 @@ function vs_nmap_scan(string $target, array $opts = []): array
                 vs_nmap_apply_fingerprint($result, $responsive['probe']['ports']);
                 $elapsed = microtime(true) - $started;
                 if ($scripts !== '' && !$disableScripts && $elapsed < 195) {
+                    // Evaluate the full open-port set on the responsive edge,
+                    // not just the ports that lacked a banner, so NSE checks
+                    // (HTTP + TLS) run against every observed service.
+                    $nsePorts = array_values(array_filter(
+                        $result['ports'] ?? [],
+                        static fn($p) => is_array($p)
+                            && in_array(strtolower((string)($p['state'] ?? '')), ['open', 'open|filtered'], true)
+                    ));
+                    if (!$nsePorts) {
+                        $nsePorts = $needs;
+                    }
                     $nseProbe = vs_nmap_probe_fingerprint(
                         $responsive['ip'],
-                        $needs,
+                        $nsePorts,
                         $binary,
                         35,
                         $scripts,
