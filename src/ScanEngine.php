@@ -281,7 +281,7 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
         'scripts'  => $profileName === 'quick' ? '' : ($safeMode ? vs_nmap_safe_scripts() : 'vuln'),
         'safe'     => $safeMode,
         'fallback' => true,
-        'timeout'  => $profileName === 'quick' ? 120 : 240,
+        'timeout'  => $profileName === 'quick' ? 90 : 160,
     ];
     $recon = ($opts['skip_recon'] ?? false)
         ? ['ports' => [], 'host' => $host, 'ip' => $ip, 'nmap' => null]
@@ -302,6 +302,30 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
         'max_js'      => (int)($opts['max_js'] ?? 6),
     ]);
     $stages['spider'] = ['duration_ms' => (int)((microtime(true) - $spiderStart) * 1000)] + $spider['stats'];
+
+    // Fold in real technologies observed by Nmap NSE header checks. The
+    // crawler can be blocked by a CDN edge (403) while NSE still gets headers.
+    try {
+        $nmapTech = !empty($recon['nmap']) ? vs_nmap_detect_technologies($recon['nmap']) : [];
+        if ($nmapTech) {
+            $mergedTech = [];
+            foreach (array_merge($spider['technologies'] ?? [], $nmapTech) as $techItem) {
+                if (!is_array($techItem) || empty($techItem['name'])) continue;
+                $tk = strtolower((string)$techItem['name']);
+                if (!isset($mergedTech[$tk])) {
+                    $mergedTech[$tk] = $techItem;
+                } elseif (empty($mergedTech[$tk]['version']) && !empty($techItem['version'])) {
+                    $mergedTech[$tk]['version'] = $techItem['version'];
+                }
+            }
+            $spider['technologies'] = array_values($mergedTech);
+            if (isset($spider['stats']) && is_array($spider['stats'])) {
+                $spider['stats']['technologies'] = count($spider['technologies']);
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('Deep scan Nmap tech parse: ' . $e->getMessage());
+    }
 
     // ---- 4. Directory fuzz --------------------------------------------
     $fuzzStart = microtime(true);

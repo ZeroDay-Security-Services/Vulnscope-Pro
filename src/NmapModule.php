@@ -29,6 +29,29 @@ function vs_nmap_enabled(): bool
     return filter_var($value, FILTER_VALIDATE_BOOLEAN);
 }
 
+/** Browser user agent used for NSE HTTP checks (CDN WAFs reject Nmap's default UA). */
+function vs_nmap_browser_useragent(): string
+{
+    return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+}
+
+/** NSE script-args: browser UA plus vhost/SNI arguments when scanning a hostname. */
+function vs_nmap_script_args(string $target = ''): string
+{
+    // Single-quote the UA so Nmap's comma-separated script-args parser keeps
+    // the comma inside "(KHTML, like Gecko)" intact.
+    $parts = ["http.useragent='" . vs_nmap_browser_useragent() . "'"];
+    $host = trim($target);
+    if ($host !== '' && !filter_var($host, FILTER_VALIDATE_IP)) {
+        $safeHost = preg_replace('/[^A-Za-z0-9.\-]/', '', $host);
+        if ($safeHost !== '') {
+            $parts[] = 'http.host=' . $safeHost;
+            $parts[] = 'tls.servername=' . $safeHost;
+        }
+    }
+    return implode(',', $parts);
+}
+
 /**
  * Run a command with an argument array (no shell interpolation), collecting
  * stdout/stderr and enforcing a wall-clock timeout.
@@ -399,6 +422,7 @@ function vs_nmap_safe_scripts(): string
     }
     $base = [
         'ftp-anon',
+        'http-headers',
         'http-trace',
         'http-default-accounts',
         'http-shellshock',
@@ -559,7 +583,7 @@ function vs_cpe_has_version(string $cpe): bool
  * Resolve every IPv4 address for a hostname. Used only for bounded
  * fingerprint retries against the same authorized target.
  */
-function vs_nmap_resolve_ipv4(string $host): array
+function vs_nmap_resolve_ipv4(string $host, bool $includeDoh = false): array
 {
     $host = trim($host);
     if ($host === '') return [];
@@ -579,6 +603,60 @@ function vs_nmap_resolve_ipv4(string $host): array
             foreach ($list as $ip) {
                 if (is_string($ip) && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) $ips[] = $ip;
             }
+        }
+    }
+    if ($includeDoh && function_exists('curl_multi_init')) {
+        // Rotating CDN A records can pin the local resolver to one edge. Also
+        // ask public DNS-over-HTTPS resolvers (bounded, best-effort) so the
+        // fallback pass can reach other edges of the same authorized hostname.
+        $urls = [
+            'https://dns.google/resolve?name=' . rawurlencode($host) . '&type=A',
+            'https://cloudflare-dns.com/dns-query?name=' . rawurlencode($host) . '&type=A',
+            'https://dns.adguard-dns.com/resolve?name=' . rawurlencode($host) . '&type=A',
+        ];
+        $mh = curl_multi_init();
+        $handles = [];
+        foreach ($urls as $i => $url) {
+            $ch = @curl_init($url);
+            if ($ch === false) continue;
+            @curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER    => true,
+                CURLOPT_CONNECTTIMEOUT_MS => 1500,
+                CURLOPT_TIMEOUT_MS        => 2500,
+                CURLOPT_FOLLOWLOCATION    => true,
+                CURLOPT_MAXREDIRS         => 2,
+                CURLOPT_SSL_VERIFYPEER    => true,
+                CURLOPT_HTTPHEADER        => ['Accept: application/dns-json'],
+                CURLOPT_USERAGENT         => vs_nmap_browser_useragent(),
+            ]);
+            curl_multi_add_handle($mh, $ch);
+            $handles[$i] = $ch;
+        }
+        if ($handles) {
+            $running = null;
+            do {
+                $status = curl_multi_exec($mh, $running);
+                if ($running) {
+                    @curl_multi_select($mh, 0.25);
+                }
+            } while ($running && $status === CURLM_OK);
+            foreach ($handles as $ch) {
+                $body = curl_multi_getcontent($ch);
+                $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                curl_multi_remove_handle($mh, $ch);
+                curl_close($ch);
+                if ($code >= 400 || !is_string($body) || $body === '') continue;
+                $json = json_decode($body, true);
+                if (!is_array($json)) continue;
+                foreach (($json['Answer'] ?? []) as $ans) {
+                    if (!is_array($ans)) continue;
+                    $type = $ans['type'] ?? null;
+                    if ($type !== 1 && $type !== 'A' && strtoupper((string)$type) !== 'A') continue;
+                    $ip = (string)($ans['data'] ?? '');
+                    if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) $ips[] = $ip;
+                }
+            }
+            curl_multi_close($mh);
         }
     }
     return array_values(array_unique($ips));
@@ -626,7 +704,8 @@ function vs_nmap_probe_fingerprint(
     int $timeout = 15,
     string $scripts = '',
     string $scriptHost = '',
-    int $scriptTimeout = 12
+    int $scriptTimeout = 12,
+    int $runTimeoutCap = 0
 ): array {
     $list = [];
     foreach ($ports as $p) {
@@ -636,9 +715,15 @@ function vs_nmap_probe_fingerprint(
     $list = array_slice(array_values(array_unique($list)), 0, 24);
     if (!$list) return [];
 
+    // -T5's default RTT timeouts (300ms/250ms) mark distant CDN edges as
+    // filtered/tcpwrapped even though the ports answer. Keep -T5's pacing but
+    // restore realistic TCP connect/RTT timeouts for reliable detection.
     $args = [
-        $binary, '-n', '-Pn', '-T5', '--reason', '-sT', '-sV',
-        '--version-intensity', '9',
+        $binary, '-n', '-Pn', '-T5',
+        '--max-rtt-timeout', '2000ms',
+        '--initial-rtt-timeout', '1000ms',
+        '--reason', '-sT', '-sV',
+        '--version-intensity', '5',
         '--max-retries', '1',
     ];
     $runScripts = '';
@@ -652,13 +737,8 @@ function vs_nmap_probe_fingerprint(
         // A host timeout aborts the whole host mid-NSE and drops collected
         // script output on some Nmap builds; bound scripts individually and
         // rely on the process wall-clock cap below instead.
-        if ($scriptHost !== '' && !filter_var($scriptHost, FILTER_VALIDATE_IP)) {
-            $safeHost = preg_replace('/[^A-Za-z0-9.\-]/', '', $scriptHost);
-            if ($safeHost !== '') {
-                $args[] = '--script-args';
-                $args[] = 'http.host=' . $safeHost . ',tls.servername=' . $safeHost;
-            }
-        }
+        $args[] = '--script-args';
+        $args[] = vs_nmap_script_args($scriptHost);
         $args[] = '--script';
         $args[] = $runScripts;
         $args[] = '--script-timeout';
@@ -672,6 +752,9 @@ function vs_nmap_probe_fingerprint(
     $args[] = $ip;
 
     $runTimeout = $runScripts !== '' ? max(45, $timeout + 35) : $timeout + 8;
+    if ($runTimeoutCap > 0) {
+        $runTimeout = min($runTimeout, max(20, $runTimeoutCap));
+    }
     $run = vs_proc_run($args, $runTimeout);
     if (strpos($run['stdout'], '<nmaprun') === false) return [];
     try {
@@ -956,7 +1039,14 @@ function vs_nmap_scan(string $target, array $opts = []): array
     // unprivileged Render workers and privileged/root test environments.
     // OS detection remains root-only.
     $unprivileged = function_exists('posix_geteuid') && posix_geteuid() !== 0;
-    $args = [$binary, '-Pn', '-T5', '--reason', '-sT'];
+    // Keep the requested -T5 pacing but override its 250-300ms RTT timeouts:
+    // slow CDN edges otherwise show as filtered/tcpwrapped (and lose NSE).
+    $args = [
+        $binary, '-Pn', '-T5',
+        '--max-rtt-timeout', '2000ms',
+        '--initial-rtt-timeout', '1000ms',
+        '--reason', '-sT',
+    ];
     if ($profile === 'fast') {
         $args[] = '-sV';
         $args[] = '--version-intensity';
@@ -984,11 +1074,27 @@ function vs_nmap_scan(string $target, array $opts = []): array
         $args[] = '1000';
     }
 
+    if ($scripts !== '' && vs_nmap_script_exists('http-headers')) {
+        // Header capture is read-only and lets technology/CVE correlation work
+        // even when the crawler is stopped by a CDN edge response.
+        $hasHeaderScript = false;
+        foreach (preg_split('/\s*,\s*/', $scripts) ?: [] as $part) {
+            if (strtolower(ltrim(trim($part), '+-')) === 'http-headers') {
+                $hasHeaderScript = true;
+                break;
+            }
+        }
+        if (!$hasHeaderScript) {
+            $scripts .= ',http-headers';
+        }
+    }
     if ($scripts !== '') {
         $args[] = '--script';
         $args[] = $scripts;
         $args[] = '--script-timeout';
         $args[] = $profile === 'vuln' ? '10s' : '15s';
+        $args[] = '--script-args';
+        $args[] = vs_nmap_script_args($target);
     }
     if (!empty($opts['os'])) {
         if ($unprivileged) {
@@ -1063,17 +1169,46 @@ function vs_nmap_scan(string $target, array $opts = []): array
         }
     }
 
-    // CDN edges sometimes accept TCP and immediately close Nmap's idle NULL
-    // probe, leaving service/product/CPE empty ("tcpwrapped"). Retry bounded
-    // focused fingerprint passes against other A records for the same
-    // authorized hostname; only real fields observed by Nmap are merged.
-    // Once a responsive edge is found, run the requested NSE set there too so
-    // vuln scripts execute with proper service/SSL recognition instead of
-    // degrading on the uncooperative edge.
-    if ($binary !== null && !empty($result['ports'])) {
-        $needs = array_values(array_filter($result['ports'], 'vs_nmap_port_needs_fingerprint'));
-        if ($needs) {
+    // CDN edges sometimes accept TCP and immediately close or ignore Nmap's
+    // probes, leaving service/product/CPE empty ("tcpwrapped") or all ports
+    // filtered. Retry bounded focused probes against other A records for the
+    // same authorized hostname; DoH resolution is included because local
+    // resolvers can stay pinned to one rotating edge. Only real observations
+    // returned by Nmap are merged.
+    if ($binary !== null) {
+        $openPorts = is_array($result['ports'] ?? null) ? $result['ports'] : [];
+        $needs = array_values(array_filter($openPorts, 'vs_nmap_port_needs_fingerprint'));
+        $observedAny = false;
+        foreach ($openPorts as $op) {
+            if (is_array($op) && vs_nmap_port_has_observed_service($op)) {
+                $observedAny = true;
+                break;
+            }
+        }
+        $scriptCount = 0;
+        foreach ($openPorts as $op) {
+            foreach (($op['scripts'] ?? []) as $rs) {
+                if (is_array($rs) && !vs_nmap_script_failed((string)($rs['output'] ?? ''))) $scriptCount++;
+            }
+        }
+        foreach (($result['scripts'] ?? []) as $rs) {
+            if (is_array($rs) && !vs_nmap_script_failed((string)($rs['output'] ?? ''))) $scriptCount++;
+        }
+        $needsScripts = ($scripts !== '' && !$disableScripts && $scriptCount === 0);
+        if ($needs || !$observedAny || $needsScripts) {
+            $probePorts = $needs;
+            if (!$probePorts) {
+                $probePorts = array_values(array_filter(
+                    $openPorts,
+                    static fn($p) => is_array($p)
+                        && in_array(strtolower((string)($p['state'] ?? '')), ['open', 'open|filtered'], true)
+                ));
+            }
+            if (!$probePorts) {
+                $probePorts = [['port' => '80'], ['port' => '443']];
+            }
             $seenIps = [];
+            if (filter_var($target, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) $seenIps[$target] = true;
             foreach (($result['hosts'] ?? []) as $h) {
                 foreach (($h['addresses'] ?? []) as $a) {
                     $addr = (string)($a['addr'] ?? '');
@@ -1081,16 +1216,19 @@ function vs_nmap_scan(string $target, array $opts = []): array
                 }
             }
             $candidates = [];
-            foreach (vs_nmap_resolve_ipv4($target) as $ip) {
+            foreach (vs_nmap_resolve_ipv4($target, true) as $ip) {
                 if (!isset($seenIps[$ip])) $candidates[] = $ip;
             }
+            // Overall Nmap budget: primary scan plus bounded fallback + NSE.
+            $scanBudget = max(45, min(300, $timeout + 45));
             $responsive = null;
             $tried = 0;
             foreach ($candidates as $ip) {
-                if ($tried >= 3) break;
-                if ((microtime(true) - $started) > 225) break;
+                $remaining = $scanBudget - (microtime(true) - $started);
+                if ($tried >= 5 || $remaining < 16) break;
                 $tried++;
-                $probe = vs_nmap_probe_fingerprint($ip, $needs, $binary, 20);
+                $probeTimeout = (int)max(10, min(24, $remaining - 8));
+                $probe = vs_nmap_probe_fingerprint($ip, $probePorts, $binary, $probeTimeout);
                 if (empty($probe['ports'])) continue;
                 $useful = false;
                 foreach ($probe['ports'] as $pp) {
@@ -1105,19 +1243,53 @@ function vs_nmap_scan(string $target, array $opts = []): array
             }
             if ($responsive !== null) {
                 vs_nmap_apply_fingerprint($result, $responsive['probe']['ports']);
-                $elapsed = microtime(true) - $started;
-                if ($scripts !== '' && !$disableScripts && $elapsed < 195) {
-                    // Evaluate the full open-port set on the responsive edge,
-                    // not just the ports that lacked a banner, so NSE checks
-                    // (HTTP + TLS) run against every observed service.
-                    $nsePorts = array_values(array_filter(
-                        $result['ports'] ?? [],
-                        static fn($p) => is_array($p)
-                            && in_array(strtolower((string)($p['state'] ?? '')), ['open', 'open|filtered'], true)
-                    ));
-                    if (!$nsePorts) {
-                        $nsePorts = $needs;
+                // If the primary edge exposed no usable port for a service the
+                // responsive edge really runs, add that observed port once.
+                $existingKeys = [];
+                foreach (($result['ports'] ?? []) as $rp) {
+                    if (is_array($rp)) $existingKeys[(string)($rp['port'] ?? '')] = true;
+                }
+                $missing = [];
+                foreach (($responsive['probe']['ports'] ?? []) as $pp) {
+                    if (!is_array($pp) || !vs_nmap_port_has_observed_service($pp)) continue;
+                    $pk = (string)($pp['port'] ?? '');
+                    if ($pk !== '' && !isset($existingKeys[$pk])) {
+                        $existingKeys[$pk] = true;
+                        $missing[] = $pp;
                     }
+                }
+                if ($missing) {
+                    $result['ports'] = array_merge(is_array($result['ports'] ?? null) ? $result['ports'] : [], $missing);
+                    if (!empty($result['hosts'][0]['ports']) && is_array($result['hosts'][0]['ports'])) {
+                        $result['hosts'][0]['ports'] = array_merge($result['hosts'][0]['ports'], $missing);
+                    } elseif (!empty($result['hosts']) && is_array($result['hosts'])) {
+                        $result['hosts'][0]['ports'] = $missing;
+                    } else {
+                        $result['hosts'][] = [
+                            'status'    => 'up',
+                            'addresses' => [['addr' => $responsive['ip'], 'type' => 'ipv4']],
+                            'hostnames' => [$target],
+                            'ports'     => $missing,
+                            'scripts'   => [],
+                            'os'        => [],
+                            'uptime'    => ['seconds' => '', 'lastboot' => ''],
+                        ];
+                    }
+                }
+                $remaining = $scanBudget - (microtime(true) - $started);
+                if ($scripts !== '' && !$disableScripts && $remaining > 20) {
+                    // Evaluate every port that actually answered on the
+                    // responsive edge (HTTP + TLS), not just ports that lacked
+                    // a banner in the primary pass.
+                    $nsePorts = [];
+                    foreach (($responsive['probe']['ports'] ?? []) as $pp) {
+                        if (is_array($pp)
+                            && in_array(strtolower((string)($pp['state'] ?? '')), ['open', 'open|filtered'], true)) {
+                            $nsePorts[] = $pp;
+                        }
+                    }
+                    if (!$nsePorts) $nsePorts = $probePorts;
+                    $nseRunCap = (int)min(65, max(20, $remaining - 2));
                     $nseProbe = vs_nmap_probe_fingerprint(
                         $responsive['ip'],
                         $nsePorts,
@@ -1125,7 +1297,8 @@ function vs_nmap_scan(string $target, array $opts = []): array
                         35,
                         $scripts,
                         $target,
-                        10
+                        10,
+                        $nseRunCap
                     );
                     if (!empty($nseProbe['ports']) || !empty($nseProbe['scripts'])) {
                         vs_nmap_apply_fingerprint($result, $nseProbe['ports']);
@@ -1833,4 +2006,52 @@ function vs_nse_findings(array $nmap): array
     }
 
     return array_values($findings);
+}
+
+/**
+ * Derive real technology fingerprints from Nmap NSE HTTP header output.
+ * Uses the same detector as the spider so header-only evidence (for example
+ * X-Powered-By: Next.js) still supports technology display and CVE lookup
+ * when a CDN/WAF blocks the crawler.
+ */
+function vs_nmap_detect_technologies(array $nmap): array
+{
+    $tech = [];
+    foreach (($nmap['ports'] ?? []) as $port) {
+        if (!is_array($port)) continue;
+        $portId = (string)($port['port'] ?? '');
+        foreach (($port['scripts'] ?? []) as $script) {
+            if (!is_array($script)
+                || strtolower((string)($script['id'] ?? '')) !== 'http-headers') {
+                continue;
+            }
+            $headers = [];
+            foreach (preg_split('/\r?\n/', (string)($script['output'] ?? '')) as $line) {
+                $line = trim($line);
+                if ($line === '' || str_starts_with($line, '(')) continue;
+                $pos = strpos($line, ':');
+                if ($pos === false) continue;
+                $name = strtolower(trim(substr($line, 0, $pos)));
+                $val  = trim(substr($line, $pos + 1));
+                if ($name === '' || $val === '') continue;
+                $headers[$name] = isset($headers[$name]) ? $headers[$name] . ', ' . $val : $val;
+            }
+            if (!$headers) continue;
+            $detected = vs_detect_tech([
+                'url'     => 'Nmap NSE http-headers (port ' . $portId . ')',
+                'headers' => $headers,
+                'body'    => '',
+            ]);
+            foreach ($detected as $t) {
+                if (!is_array($t) || empty($t['name'])) continue;
+                $key = strtolower((string)$t['name']);
+                if (!isset($tech[$key])) {
+                    $tech[$key] = $t;
+                } elseif (empty($tech[$key]['version']) && !empty($t['version'])) {
+                    $tech[$key]['version'] = $t['version'];
+                }
+            }
+        }
+    }
+    return array_values($tech);
 }

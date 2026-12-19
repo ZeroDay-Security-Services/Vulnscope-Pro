@@ -83,6 +83,8 @@ if (isset($_GET['action'])) {
                 'fallback'    => ($_POST['fallback'] ?? '0') === '1',
             ]);
             $public = vs_nmap_public($scan);
+            $detectedTech = [];
+            try { $detectedTech = vs_nmap_detect_technologies($scan); } catch (Throwable $e) { error_log('Nmap tech parse: ' . $e->getMessage()); }
             $nseFindings = vs_nse_findings($scan);
             try { enrich_findings_intel($nseFindings); } catch (Throwable $e) { /* intel is best-effort */ }
             $exposure = vs_exposure_findings($scan['ports'] ?? []);
@@ -124,6 +126,7 @@ if (isset($_GET['action'])) {
                 'target'    => $host,
                 'ip'        => $ip,
                 'findings'  => $findings,
+                'technologies' => $detectedTech,
                 'scan'      => $public,
                 'recon'     => ['host' => $host, 'ip' => $ip, 'ports' => $scan['ports'] ?? [], 'nmap' => $public],
                 'summary'   => [
@@ -204,6 +207,12 @@ if (isset($_GET['action'])) {
 
             $nmap = vs_nmap_scan($host, $nmapOpts);
             $public = vs_nmap_public($nmap);
+            $detectedTech = [];
+            try {
+                $detectedTech = vs_nmap_detect_technologies($nmap);
+            } catch (Throwable $te) {
+                error_log('Scan tech parse: ' . $te->getMessage());
+            }
             $nseFindings = vs_nse_findings($nmap);
             try { enrich_findings_intel($nseFindings); } catch (Throwable $e) { /* intel is best-effort */ }
 
@@ -211,7 +220,7 @@ if (isset($_GET['action'])) {
             $openPorts = $nmap['ports'] ?? [];
             $intelMeta = [];
             try {
-                [$cveFindings, $openPorts, $intelMeta] = vs_correlate_cves($nmap['ports'] ?? [], $ip);
+                [$cveFindings, $openPorts, $intelMeta] = vs_correlate_cves($nmap['ports'] ?? [], $ip, $detectedTech);
             } catch (Throwable $ie) {
                 error_log('Scan CVE correlation: ' . $ie->getMessage());
             }
@@ -235,6 +244,7 @@ if (isset($_GET['action'])) {
                 'target'   => $host,
                 'ip'       => $ip,
                 'findings' => $findings,
+                'technologies' => $detectedTech,
                 'api_status' => array_merge(get_api_status(), [
                     'vulnlookup' => 'public API',
                     'epss'       => 'enabled',
@@ -414,8 +424,14 @@ if (isset($_GET['action'])) {
             $nse_findings = [];
             $enriched_ports = [];
             $intel_meta = [];
+            $detectedTech = [];
             try {
-                [$cve_findings, $enriched_ports, $intel_meta] = vs_correlate_cves($module1['ports'], $ip);
+                $detectedTech = !empty($module1['nmap']) ? vs_nmap_detect_technologies($module1['nmap']) : [];
+            } catch (Throwable $te) {
+                error_log('Full scan tech parse: ' . $te->getMessage());
+            }
+            try {
+                [$cve_findings, $enriched_ports, $intel_meta] = vs_correlate_cves($module1['ports'], $ip, $detectedTech);
             } catch (Throwable $ie) {
                 error_log('Full scan CVE correlation: ' . $ie->getMessage());
             }
@@ -446,6 +462,7 @@ if (isset($_GET['action'])) {
             $response['summary']['cpe_lookups'] = $intel_meta['cpe_lookups'] ?? 0;
             $response['summary']['duration_ms'] = (int)((microtime(true) - $t0) * 1000);
             $response['summary']['cookie_used'] = $cookie !== '';
+            $response['technologies'] = $detectedTech;
             $response = vs_scrub_scan_data($response);
 
             /* ---- persist ---- */
