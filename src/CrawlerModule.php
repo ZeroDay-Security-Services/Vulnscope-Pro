@@ -254,6 +254,9 @@ function vs_detect_tech(array $page): array
         if (preg_match('/Express/i', $headers['x-powered-by'])) {
             $add('Express.js', 'X-Powered-By header');
         }
+        if (preg_match('/Next\.js/i', $headers['x-powered-by'])) {
+            $add('Next.js', 'X-Powered-By header');
+        }
     }
     if (isset($headers['x-aspnet-version'])) {
         $add('ASP.NET', 'X-AspNet-Version header', $headers['x-aspnet-version']);

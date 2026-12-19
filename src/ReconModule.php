@@ -21,7 +21,6 @@ function vs_module1_recon(string $host, string $ip, array $nmapOpts = []): array
         'whois'        => null,
         'nmap'         => null,
         'scan_engine'  => 'unknown',
-        'errors'       => [],
     ];
 
     // ---- DNS: A / AAAA / MX / TXT / CNAME / NS ----
@@ -52,7 +51,7 @@ function vs_module1_recon(string $host, string $ip, array $nmapOpts = []): array
                 }
             }
         } catch (Throwable $e) {
-            $recon['errors'][] = "DNS {$type}: " . $e->getMessage();
+            error_log('Recon DNS ' . $type . ': ' . $e->getMessage());
         }
     }
     if ($recon['dns']['A'] === [] && $host === $ip) { $recon['dns']['A'][] = $ip; }
@@ -84,7 +83,7 @@ function vs_module1_recon(string $host, string $ip, array $nmapOpts = []): array
                 'extrainfo' => (string)($p['extrainfo'] ?? ''),
                 'cpe'       => $p['cpe'] ?? [],
                 'cpes'      => $p['cpes'] ?? [],
-                'scripts'   => $p['scripts'] ?? [],
+                'scripts'   => vs_nmap_public_scripts($p['scripts'] ?? []),
             ];
             if ($product !== '' || $version !== '') {
                 $recon['banners'][] = [
@@ -93,18 +92,15 @@ function vs_module1_recon(string $host, string $ip, array $nmapOpts = []): array
                 ];
             }
         }
-        if (!empty($scan['errors'])) {
-            $recon['errors'] = array_merge($recon['errors'], $scan['errors']);
-        }
     } catch (Throwable $e) {
-        $recon['errors'][] = 'Port scan: ' . $e->getMessage();
+        error_log('Recon port scan: ' . $e->getMessage());
     }
 
     // ---- Whois: raw socket (IANA referral chain) with RDAP-over-HTTPS fallback ----
     try {
         $recon['whois'] = vs_whois_lookup($host);
     } catch (Throwable $e) {
-        $recon['errors'][] = 'Whois: ' . $e->getMessage();
+        error_log('Recon whois: ' . $e->getMessage());
     }
 
     return $recon;

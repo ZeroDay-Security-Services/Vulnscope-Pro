@@ -4,6 +4,17 @@
  * now also include-able from public/index.php for single-URL behavior.
  * Endpoints: scan | recon | fuzz | payloads | full | export
  */
+
+/**
+ * Log the real failure server-side and return a safe, generic client message.
+ * Backend exception text (paths, commands, stack details) never crosses the API.
+ */
+function vs_api_error_message(Throwable $e, string $public = 'Request could not be completed. Please try again.'): string
+{
+    error_log('[vulnscope-api] ' . get_class($e) . ': ' . $e->getMessage());
+    return $public;
+}
+
 if (isset($_GET['action'])) {
     header('Content-Type: application/json');
     header('X-Content-Type-Options: nosniff');
@@ -27,9 +38,7 @@ if (isset($_GET['action'])) {
     if ($_GET['action'] === 'nmap-status') {
         echo json_encode([
             'success' => true,
-            'nmap'    => vs_nmap_status(),
-            'php'     => PHP_VERSION,
-            'proc_open' => function_exists('proc_open'),
+            'nmap'    => vs_nmap_status_public(),
         ], JSON_UNESCAPED_UNICODE);
         exit;
     }
@@ -46,8 +55,8 @@ if (isset($_GET['action'])) {
             if (!$status['available']) {
                 echo json_encode([
                     'success' => false,
-                    'message' => 'Nmap is not installed or NMAP_ENABLE=0. ' . $status['install_hint'],
-                    'nmap'    => $status,
+                    'message' => 'Nmap engine is unavailable. Scan could not be completed.',
+                    'nmap'    => vs_nmap_status_public(),
                 ], JSON_UNESCAPED_UNICODE);
                 exit;
             }
@@ -109,7 +118,7 @@ if (isset($_GET['action'])) {
                 }
             }
 
-            echo json_encode([
+            echo json_encode(vs_scrub_scan_data([
                 'success'   => true,
                 'scan_type' => 'nmap',
                 'target'    => $host,
@@ -135,10 +144,10 @@ if (isset($_GET['action'])) {
                 ],
                 'severity_distribution' => $dist,
                 'api_status' => get_api_status(),
-            ], JSON_UNESCAPED_UNICODE);
+            ]), JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -181,6 +190,9 @@ if (isset($_GET['action'])) {
                     if ($crow && (time() - (int)$crow['cached_at'] < $cache_ttl)) {
                         $cached = json_decode($crow['response_json'], true);
                         if ($cached) {
+                            // Older cache rows may still carry command/error
+                            // fields; scrub them before they reach the client.
+                            $cached = vs_scrub_scan_data($cached);
                             $cached['cached'] = true;
                             $cached['cached_at'] = date('Y-m-d H:i:s', (int)$crow['cached_at']);
                             echo json_encode($cached, JSON_UNESCAPED_UNICODE);
@@ -198,11 +210,10 @@ if (isset($_GET['action'])) {
             $cveFindings = [];
             $openPorts = $nmap['ports'] ?? [];
             $intelMeta = [];
-            $intelError = null;
             try {
                 [$cveFindings, $openPorts, $intelMeta] = vs_correlate_cves($nmap['ports'] ?? [], $ip);
             } catch (Throwable $ie) {
-                $intelError = $ie->getMessage();
+                error_log('Scan CVE correlation: ' . $ie->getMessage());
             }
 
             $findings = vs_normalize_findings(array_merge(
@@ -244,7 +255,6 @@ if (isset($_GET['action'])) {
                     'nmap_version'     => $public['version'],
                     'nmap_profile'     => $public['profile'],
                     'cpe_lookups'      => $intelMeta['cpe_lookups'] ?? 0,
-                    'intel_error'      => $intelError,
                 ],
                 'severity_distribution' => $dist,
                 'debug_info' => [
@@ -264,7 +274,7 @@ if (isset($_GET['action'])) {
                     );
                     $stmt->execute([
                         $host, $ip, $risk_score,
-                        substr(json_encode($openPorts ?: ($scan['ports'] ?? [])), 0, 65535),
+                        substr(json_encode($openPorts ?: ($nmap['ports'] ?? [])), 0, 65535),
                         json_encode([
                             'scan_type' => 'scan',
                             'nmap'      => $public,
@@ -281,10 +291,10 @@ if (isset($_GET['action'])) {
                 }
             }
 
-            echo json_encode($response, JSON_UNESCAPED_UNICODE);
+            echo json_encode(vs_scrub_scan_data($response), JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -296,10 +306,10 @@ if (isset($_GET['action'])) {
             $validation  = validate_target($target_raw);
             if (!$validation) throw new Exception('Invalid or unreachable target.');
             $host = $validation['host']; $ip = $validation['ip'];
-            echo json_encode(['success' => true, 'recon' => vs_module1_recon($host, $ip)], JSON_UNESCAPED_UNICODE);
+            echo json_encode(vs_scrub_scan_data(['success' => true, 'recon' => vs_module1_recon($host, $ip)]), JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -318,7 +328,7 @@ if (isset($_GET['action'])) {
             echo json_encode(['success' => true, 'fuzz' => vs_module2_fuzz($host, $port, $tls, 20, $cookie)], JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -338,7 +348,7 @@ if (isset($_GET['action'])) {
             echo json_encode(['success' => true, 'payload_scan' => vs_module3_payloads($host, $port, $tls, $paths, $cookie)], JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -364,13 +374,20 @@ if (isset($_GET['action'])) {
                 'timeout'  => 240,
             ]);
 
-            // pick a web port (prefer 80/443, else first HTTP-ish open port)
+            // pick a web port (prefer HTTPS, else the first HTTP-ish open port)
+            $reconPorts = $module1['ports'] ?? [];
             $web_port = 0; $tls = false;
-            foreach ($module1['ports'] as $p) {
-                if (in_array((int)$p['port'], [80, 443, 8080, 8443, 8008, 8888, 3000, 5000], true)) {
-                    $web_port = (int)$p['port'];
-                    $tls      = in_array($web_port, [443, 8443], true);
-                    break;
+            if ($reconPorts) {
+                [$candidatePort, $candidateTls] = vs_pick_web_port($reconPorts);
+                $openPorts = [];
+                foreach ($reconPorts as $rp) {
+                    if (strtolower((string)($rp['state'] ?? 'open')) === 'open') {
+                        $openPorts[(string)($rp['port'] ?? '')] = true;
+                    }
+                }
+                if (isset($openPorts[(string)$candidatePort])) {
+                    $web_port = (int)$candidatePort;
+                    $tls = (bool)$candidateTls;
                 }
             }
             if ($web_port === 0) {
@@ -397,16 +414,15 @@ if (isset($_GET['action'])) {
             $nse_findings = [];
             $enriched_ports = [];
             $intel_meta = [];
-            $intel_error = null;
             try {
                 [$cve_findings, $enriched_ports, $intel_meta] = vs_correlate_cves($module1['ports'], $ip);
             } catch (Throwable $ie) {
-                $intel_error = $ie->getMessage();
+                error_log('Full scan CVE correlation: ' . $ie->getMessage());
             }
             try {
                 $nse_findings = !empty($module1['nmap']) ? vs_nse_findings($module1['nmap']) : [];
             } catch (Throwable $ie) {
-                $intel_error = $intel_error ?: ('NSE parse: ' . $ie->getMessage());
+                error_log('Full scan NSE parse: ' . $ie->getMessage());
             }
 
             // ---- MODULE 4: export envelope (module findings + CVE intel merged) ----
@@ -430,7 +446,7 @@ if (isset($_GET['action'])) {
             $response['summary']['cpe_lookups'] = $intel_meta['cpe_lookups'] ?? 0;
             $response['summary']['duration_ms'] = (int)((microtime(true) - $t0) * 1000);
             $response['summary']['cookie_used'] = $cookie !== '';
-            if ($intel_error !== null) { $response['summary']['intel_error'] = $intel_error; }
+            $response = vs_scrub_scan_data($response);
 
             /* ---- persist ---- */
             if ($db) {
@@ -451,7 +467,7 @@ if (isset($_GET['action'])) {
             echo json_encode($response, JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -464,18 +480,18 @@ if (isset($_GET['action'])) {
             $stmt->execute([trim($_GET['target'] ?? '')]);
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$row) throw new Exception('No stored scan for this target.');
-            echo json_encode([
+            echo json_encode(vs_scrub_scan_data([
                 'success'       => true,
                 'target'        => $row['target'],
                 'ip'            => $row['ip_address'],
                 'risk_score'    => (int)$row['risk_score'],
-                'intelligence'  => json_decode($row['intelligence_data'], true),
-                'findings'      => json_decode($row['vulnerabilities'], true),
+                'intelligence'  => json_decode($row['intelligence_data'], true) ?: [],
+                'findings'      => json_decode($row['vulnerabilities'], true) ?: [],
                 'exported_at'   => date('c'),
-            ], JSON_UNESCAPED_UNICODE);
+            ]), JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -508,7 +524,7 @@ if (isset($_GET['action'])) {
             echo json_encode(vs_deep_scan($validation['host'], $validation['ip'], $opts), JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -529,10 +545,10 @@ if (isset($_GET['action'])) {
                 'max_depth' => (int)($_POST['max_depth'] ?? 2),
                 'cookie'    => vs_sanitize_cookie(trim((string)($_POST['cookie'] ?? ''))),
             ]);
-            echo json_encode(['success' => true, 'base_url' => $base, 'web_port' => $port, 'tls' => $tls, 'spider' => $spider], JSON_UNESCAPED_UNICODE);
+            echo json_encode(vs_scrub_scan_data(['success' => true, 'base_url' => $base, 'web_port' => $port, 'tls' => $tls, 'spider' => $spider]), JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -559,7 +575,7 @@ if (isset($_GET['action'])) {
                 $fuzz = vs_module2_fuzz($host, $port, $tls, 20, $cookie);
                 $result = vs_passive_scan($spider, ['base' => $base, 'port' => $port, 'fuzz' => $fuzz, 'cookie' => $cookie]);
                 $findings = array_map('vs_finding_from_alert', $result['alerts']);
-                echo json_encode([
+                echo json_encode(vs_scrub_scan_data([
                     'success'   => true,
                     'scan_type' => 'passive',
                     'target'    => $host,
@@ -571,7 +587,7 @@ if (isset($_GET['action'])) {
                     'passive'   => $result,
                     'findings'  => $findings,
                     'summary'   => ['target' => $host, 'ip' => $validation['ip'], 'risk_score' => calculate_risk_score($findings, 0), 'total_findings' => count($findings), 'scan_engine' => 'Passive Rules'],
-                ], JSON_UNESCAPED_UNICODE);
+                ]), JSON_UNESCAPED_UNICODE);
             } else {
                 $result = vs_active_scan($spider, $base, [
                     'cookie'       => $cookie,
@@ -580,7 +596,7 @@ if (isset($_GET['action'])) {
                     'aggressive'   => !isset($_POST['safe']) || $_POST['safe'] !== '1',
                 ]);
                 $findings = array_map('vs_finding_from_alert', $result['alerts']);
-                echo json_encode([
+                echo json_encode(vs_scrub_scan_data([
                     'success'   => true,
                     'scan_type' => 'active',
                     'target'    => $host,
@@ -591,11 +607,11 @@ if (isset($_GET['action'])) {
                     'active'    => $result,
                     'findings'  => $findings,
                     'summary'   => ['target' => $host, 'ip' => $validation['ip'], 'risk_score' => calculate_risk_score($findings, 0), 'total_findings' => count($findings), 'scan_engine' => 'Active Rules'],
-                ], JSON_UNESCAPED_UNICODE);
+                ]), JSON_UNESCAPED_UNICODE);
             }
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -637,7 +653,7 @@ if (isset($_GET['action'])) {
             ], JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(400);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -676,7 +692,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(400);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -719,7 +735,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -755,7 +771,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -799,7 +815,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -836,12 +852,15 @@ if (isset($_GET['action'])) {
                 if (!$res['ok']) {
                     throw new Exception((string)($res['error'] ?? 'check failed'));
                 }
+                foreach (($res['errors'] ?? []) as $watchErr) {
+                    error_log('Watchlist check: ' . $watchErr);
+                }
                 echo json_encode([
                     'success'  => true,
                     'checked'  => $res['checked'],
                     'new'      => $res['new'],
                     'notified' => $res['notified'],
-                    'errors'   => $res['errors'],
+                    'error_count' => count($res['errors'] ?? []),
                     'watchlists' => vs_watchlists(),
                 ], JSON_UNESCAPED_UNICODE);
             } else {
@@ -856,7 +875,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -911,7 +930,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(400);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -949,7 +968,7 @@ if (isset($_GET['action'])) {
             ], JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -1031,7 +1050,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(500);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -1069,7 +1088,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(400);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }
@@ -1099,7 +1118,7 @@ if (isset($_GET['action'])) {
             }
         } catch (Throwable $e) {
             http_response_code(400);
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            echo json_encode(['success' => false, 'message' => vs_api_error_message($e)]);
         }
         exit;
     }

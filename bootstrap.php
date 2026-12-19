@@ -28,9 +28,10 @@ register_shutdown_function(function () {
             http_response_code(500);
             header('Content-Type: application/json');
         }
+        error_log('PHP fatal: ' . $e['message'] . ' in ' . $e['file'] . ' on line ' . $e['line']);
         echo json_encode([
             'success' => false,
-            'message' => 'PHP fatal: ' . $e['message'] . ' in ' . basename($e['file']) . ' on line ' . $e['line'],
+            'message' => 'Request could not be completed. Please try again.',
         ]);
     }
 });

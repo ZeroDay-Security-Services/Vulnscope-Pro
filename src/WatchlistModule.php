@@ -118,7 +118,8 @@ function vs_watchlist_add(string $vendor, string $product, float $min_cvss = 0.0
         $stmt->execute([$vendor, $product, max(0.0, min(10.0, $min_cvss)), $webhook, $frequency, $hazardThreshold]);
         return ['ok' => true, 'id' => (int)$pdo->lastInsertId()];
     } catch (Throwable $e) {
-        return ['ok' => false, 'error' => $e->getMessage()];
+        error_log('Watchlist save: ' . $e->getMessage());
+        return ['ok' => false, 'error' => 'Watchlist could not be saved.'];
     }
 }
 
@@ -168,7 +169,8 @@ function vs_watchlist_check(?int $only_id = null): array
         try {
             $hits = vl_vendor_product((string)$wl['vendor'], (string)$wl['product'], 30);
         } catch (Throwable $e) {
-            $report['errors'][] = $wl['vendor'] . ':' . $wl['product'] . ' — ' . $e->getMessage();
+            error_log('Watchlist advisory lookup: ' . $e->getMessage());
+            $report['errors'][] = 'advisory lookup failed';
             continue;
         }
         if (!$hits) {
@@ -208,7 +210,8 @@ function vs_watchlist_check(?int $only_id = null): array
                     }
                 }
             } catch (Throwable $e) {
-                $report['errors'][] = 'hazard batch — ' . $e->getMessage();
+                error_log('Watchlist hazard batch: ' . $e->getMessage());
+                $report['errors'][] = 'hazard enrichment failed';
             }
         }
 
@@ -261,9 +264,12 @@ function vs_watchlist_check(?int $only_id = null): array
                     $upd->execute([$n['id']]);
                     $report['notified']++;
                 } else {
-                    $err = 'HTTP ' . ($res['status'] ?? 0) . ' ' . ($res['error'] ?? '');
+                    if (!empty($res['error'])) {
+                        error_log('Watchlist webhook delivery: ' . (string)$res['error']);
+                    }
+                    $err = 'delivery failed' . (!empty($res['status']) ? ' (HTTP ' . (int)$res['status'] . ')' : '');
                     $upd->execute([$err, $n['id']]);
-                    $report['errors'][] = 'webhook ' . $wl['vendor'] . ':' . $wl['product'] . ' — ' . $err;
+                    $report['errors'][] = 'webhook delivery failed';
                     break; // failing endpoint: stop hammering
                 }
             }
@@ -290,6 +296,7 @@ function vs_notifications(int $limit = 50): array
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
             $r['payload'] = json_decode((string)$r['payload'], true);
+            unset($r['error'], $r['webhook_url']);
         }
         unset($r);
         return $rows;

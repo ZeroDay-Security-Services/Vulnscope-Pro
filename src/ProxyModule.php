@@ -129,7 +129,7 @@ function vs_compose_request(array $spec): array
     $iP = filter_var(gethostbyname($host), FILTER_VALIDATE_IP);
     $internal = $iP && !filter_var($iP, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
     if ($internal && !ALLOW_INTERNAL_SCAN) {
-        return ['ok' => false, 'error' => 'Blocked: internal network target (set ALLOW_INTERNAL_SCAN to allow lab use).'];
+        return ['ok' => false, 'error' => 'Target is not allowed.'];
     }
 
     $headers = [];
@@ -163,7 +163,8 @@ function vs_compose_request(array $spec): array
     if ($raw === false) {
         $err = curl_error($ch);
         curl_close($ch);
-        return ['ok' => false, 'error' => 'cURL: ' . $err];
+        error_log('Proxy replay: ' . $err);
+        return ['ok' => false, 'error' => 'Request could not be completed.'];
     }
     $code   = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $headerSize = (int)curl_getinfo($ch, CURLINFO_HEADER_SIZE);

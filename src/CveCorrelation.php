@@ -50,7 +50,7 @@ function vs_top_cpe_hits(array $hits, int $limit = 20): array
  * CPE matching (primary) and product/version keyword search (fallback).
  * Returns [findings (flat), open_ports (enriched), intel_meta].
  */
-function vs_correlate_cves(array $module1_ports, string $ip): array {
+function vs_correlate_cves(array $module1_ports, string $ip, array $detected_technologies = []): array {
     $findings   = [];
     $open_ports = [];
     $intel      = [
@@ -113,7 +113,9 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
         }
 
         // ---- Fallback: only real product strings, never port guesses.
-        if ($product !== '' && !in_array(strtolower($product), ['tcpwrapped', 'unknown'], true)) {
+        // Edge/CDN labels like Hostinger's "hcdn" are infrastructure, not an
+        // installable software product with a CVE history to correlate.
+        if ($product !== '' && !in_array(strtolower($product), ['tcpwrapped', 'unknown', 'hcdn'], true)) {
             $norm = normalize_product($product);
             if ($norm !== '') {
                 $kw = $version !== '' ? $norm . ' ' . $version : $norm;
@@ -135,13 +137,12 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
         $intel['cpe_lookups']++;
         $hits = [];
 
-        if (NVD_API_KEY) {
-            foreach (query_nvd_cpe($cpe, 40) as $hit) {
-                $hit['confidence']  = 'High';
-                $hit['match_basis'] = 'cpe';
-                $hit['matched_cpe'] = $cpe;
-                $hits[] = $hit;
-            }
+        // NVD CPE lookup is public and keyless; an API key only raises limits.
+        foreach (query_nvd_cpe($cpe, 40) as $hit) {
+            $hit['confidence']  = 'High';
+            $hit['match_basis'] = 'cpe';
+            $hit['matched_cpe'] = $cpe;
+            $hits[] = $hit;
         }
         foreach (vl_cpe_search($cpe, 40) as $rec) {
             $hit = vs_finding_from_vl_record($rec, 'Vulnerability-Lookup CPE', $cpe);
@@ -158,19 +159,43 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
         }
     }
 
+    // ---- Real web technologies identified by the spider (headers/markup). ----
+    // The CDN in front of many sites can make Nmap service detection report
+    // "tcpwrapped" without a product; genuine framework evidence from the
+    // crawled pages still supports a product keyword lookup (never a port guess).
+    $genericTech = ['application stack', 'php session', 'java servlet', 'unknown'];
+    foreach ($detected_technologies as $tech) {
+        if (!is_array($tech)) { continue; }
+        $name = trim((string)($tech['name'] ?? ''));
+        if ($name === '' || in_array(strtolower($name), $genericTech, true)) { continue; }
+        $version = trim((string)($tech['version'] ?? ''));
+        $norm = normalize_product($name);
+        if ($norm === '') { continue; }
+        $kw = $version !== '' ? $norm . ' ' . $version : $norm;
+        if (!isset($kw_map[$kw])) {
+            $kw_map[$kw] = ['contexts' => [], 'confidence' => $version !== '' ? 'Medium' : 'Low'];
+        }
+        $kw_map[$kw]['contexts'][] = [
+            'port_id'       => '',
+            'service_label' => trim($name . ($version !== '' ? ' ' . $version : '')) . ' (detected technology)',
+        ];
+        if ($version !== '') { $kw_map[$kw]['confidence'] = 'Medium'; }
+    }
+
     // ---- Keyword fallback (only detected products/versions). ----------------
-    $kw_map = array_slice($kw_map, 0, 6, true);
+    // NVD's keywordSearch is public/keyless (lower rate limit without a key).
+    // The legacy cve.circl.lu keyword endpoint is retired (404), so do not
+    // waste a request on it.
+    $kwLimit = NVD_API_KEY !== '' ? 6 : 4;
+    $kw_map = array_slice($kw_map, 0, $kwLimit, true);
     if ($kw_map) {
         $requests = [];
         $req_meta = [];
+        $nvdHeaders = NVD_API_KEY !== '' ? ['apiKey: ' . NVD_API_KEY] : [];
         foreach ($kw_map as $kw => $info) {
             $kw_enc = urlencode($kw);
-            if (NVD_API_KEY) {
-                $req_meta[] = ['source' => 'nvd', 'kw' => $kw];
-                $requests[] = ['url' => NVD_API_BASE . '?keywordSearch=' . $kw_enc . '&resultsPerPage=25', 'headers' => ['apiKey: ' . NVD_API_KEY], 'timeout' => 12];
-            }
-            $req_meta[] = ['source' => 'circl', 'kw' => $kw];
-            $requests[] = ['url' => CIRCL_API_BASE . 'search/' . $kw_enc, 'headers' => [], 'timeout' => 10];
+            $req_meta[] = ['source' => 'nvd', 'kw' => $kw];
+            $requests[] = ['url' => NVD_API_BASE . '?keywordSearch=' . $kw_enc . '&resultsPerPage=100', 'headers' => $nvdHeaders, 'timeout' => 15];
             if (OPENCVE_USER && OPENCVE_PASS) {
                 $req_meta[] = ['source' => 'opencve', 'kw' => $kw];
                 $requests[] = ['url' => OPENCVE_API_BASE . 'cves?search=' . $kw_enc . '&limit=20', 'headers' => ['Accept: application/json'], 'userpwd' => OPENCVE_USER . ':' . OPENCVE_PASS, 'timeout' => 12];
@@ -207,14 +232,6 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
                         $cwe = $w['description'][0]['value'] ?? ''; if ($cwe) { break; }
                     }
                     $hits[] = ['id' => $id, 'cvss' => (float)$score, 'severity' => classify_severity($score), 'summary' => $desc, 'source' => 'NVD', 'vector' => $vector, 'cwe' => $cwe, 'published' => substr($cve['published'] ?? '', 0, 10)];
-                }
-            } elseif ($src === 'circl') {
-                $items = isset($data[0]) ? $data : ($data['results'] ?? []);
-                foreach (array_slice($items, 0, 15) as $cve) {
-                    $id = $cve['id'] ?? ($cve['cve_id'] ?? '');
-                    if (!$id) { continue; }
-                    $score = (float)($cve['cvss'] ?? $cve['cvss_score'] ?? 0);
-                    $hits[] = ['id' => $id, 'cvss' => $score, 'severity' => classify_severity($score), 'summary' => $cve['summary'] ?? $cve['description'] ?? 'No summary.', 'source' => 'CIRCL', 'vector' => $cve['cvss-vector'] ?? '', 'cwe' => $cve['cwe'] ?? '', 'published' => substr($cve['Published'] ?? $cve['published'] ?? '', 0, 10)];
                 }
             } elseif ($src === 'opencve') {
                 $items = $data['results'] ?? $data;
@@ -256,9 +273,13 @@ function vs_correlate_cves(array $module1_ports, string $ip): array {
     }
 
     // Non-CPE advisory lookups may return CVEs without a CVSS score. Try to
-    // fill those from the CPE-aware Vulnerability-Lookup record.
+    // fill those from the CPE-aware Vulnerability-Lookup record, bounded so a
+    // large keyword result set can never stall the scan on remote lookups.
+    $vlFills = 0;
     foreach ($findings as $id => &$finding) {
+        if ($vlFills >= 4) { break; }
         if ((float)($finding['cvss'] ?? 0) > 0 || !preg_match('/^CVE-\d{4}-\d+$/', (string)$id)) { continue; }
+        $vlFills++;
         $rec = vl_lookup_cve($id);
         if (!$rec) { continue; }
         if ((float)$rec['cvss'] > 0) {

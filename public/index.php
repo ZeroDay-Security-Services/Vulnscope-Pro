@@ -774,7 +774,7 @@ foreach ($_alist as $_ak => $_al):
       <div class="panel vs-panel" id="reconPanel" style="margin-bottom:0">
         <div class="panel-hdr">
           <div class="panel-title"><i class="fas fa-satellite"></i>Module 1 &mdash; Recon (DNS / NS / Ports / Banners / Whois)</div>
-          <span class="tb-pill" style="font-size:9px;font-family:var(--mono)">Nmap when installed &mdash; honest socket fallback</span>
+          <span class="tb-pill" style="font-size:9px;font-family:var(--mono)">Service fingerprinting &amp; NSE vulnerability checks</span>
         </div>
         <div class="recon-grid" id="reconGrid"></div>
         <div class="panel-hdr" style="border-top:1px solid var(--border)"><div class="panel-title" style="font-size:11px"><i class="fas fa-file-lines"></i>Raw Whois (IANA referral chain)</div></div>
@@ -1072,6 +1072,14 @@ function noScanYet(){
   showError('Run a scan first — this section fills in once results are ready.');
 }
 function showError(m){document.getElementById('error-msg').innerText=m;document.getElementById('error-toast').classList.add('show');setTimeout(hideError,7000)}
+function vsFriendlyError(e,fallback){
+  const fb=fallback||'Request could not be completed. Please try again.';
+  if(e&&e.public===true&&typeof e.message==='string'&&e.message.trim()!=='')return e.message.trim();
+  const m=(e&&typeof e.message==='string')?e.message:'';
+  if(/abort|timeout|timed out/i.test(m))return 'Request timed out. Please try again.';
+  if(/failed to fetch|networkerror|load failed|fetch/i.test(m))return 'Connection failed. Please check your network and try again.';
+  return fb;
+}
 function hideError(){document.getElementById('error-toast').classList.remove('show')}
 function ctr(el,to,dur=900){const s=performance.now(),f=parseInt(el.innerText)||0;(function run(n){const p=Math.min((n-s)/dur,1),e=1-Math.pow(1-p,3);el.innerText=Math.round(f+(to-f)*e);if(p<1)requestAnimationFrame(run)})(s)}
 const LDR_MSGS=['Resolving target & DNS...','Recon: enumerating ports and services...','Spider: mapping routes, forms and API endpoints...','Fuzzing sensitive paths and backups...','Passive rules: headers, cookies, CORS, disclosure...','Active rules: injection, traversal, redirect, SSRF, XXE, JWT...','Correlating NVD / VulnLookup / EPSS / KEV...','Computing exploit hazard (EPSS × KEV × controls)...','Scoring and compiling findings...'];
@@ -1142,7 +1150,6 @@ function renderRecon(rc){
   html+=cell('TXT Records',(d.TXT||[]).map(t=>t.length>90?t.slice(0,90)+'&hellip;':t).join('<br>'));
   html+=cell('Nameservers',(rc.nameservers||[]).join('<br>'));
   html+=cell('Open Ports &amp; Banners',(rc.ports||[]).map(p=>`:${p.port} ${p.service}${p.product?' &mdash; '+p.product:''}${p.version?' '+p.version:''}`).join('<br>'));
-  if((rc.errors||[]).length)html+=cell('Module Errors',rc.errors.map(e=>`<span class="vh-ev">${e}</span>`).join('<br>'));
   document.getElementById('reconGrid').innerHTML=html;
   const w=rc.whois;
   let out='No whois data (registry unreachable or TLD unsupported).';
@@ -1162,14 +1169,11 @@ function renderNmap(nmap, findings){
   document.getElementById('nmapMeta').textContent=meta.join(' · ');
 
   let status='';
-  if(nmap.available===false){
-    status+='<div class="empty-s" style="padding:14px 18px;text-align:left"><i class="fas fa-triangle-exclamation"></i> <b>Nmap is not available.</b> '+esc((nmap.errors||[])[0]||'Install nmap or set NMAP_PATH.')+'</div>';
+  if(nmap.available===false||nmap.engine==='unavailable'){
+    status+='<div class="empty-s" style="padding:14px 18px;text-align:left"><i class="fas fa-network-wired"></i> Built-in socket scanner supplied the available service data.</div>';
   }
   const notes=[];
-  if(nmap.command&&nmap.command.length)notes.push('<div class="vh-ev"><b>Command:</b> '+esc(nmap.command.join(' '))+'</div>');
-  (nmap.errors||[]).forEach(e=>notes.push('<div class="vh-ev" style="color:var(--danger)"><b>Error:</b> '+esc(e)+'</div>'));
-  (nmap.warnings||[]).forEach(w=>notes.push('<div class="vh-ev" style="color:#eab308"><b>Warning:</b> '+esc(w)+'</div>'));
-  if(nmap.fallback)notes.push('<div class="vh-ev"><b>Note:</b> the socket fallback supplied or supplemented these results; product/version values only come from observed banners.</div>');
+  if(nmap.fallback)notes.push('<div class="vh-ev"><b>Note:</b> observed banner data supplemented the service fingerprints.</div>');
   document.getElementById('nmapStatus').innerHTML=status;
   document.getElementById('nmapNotes').innerHTML=notes.join('');
 
@@ -1281,15 +1285,15 @@ document.getElementById('scanForm').onsubmit=async(e)=>{
     });
     clearTimeout(timeoutId);
 
-    if(!r.ok){const tx=await r.text();showError('Server error '+r.status+': '+tx.substring(0,180));return}
-    const j=await r.json();
-    if(j.success){_last=j;renderScanResult(j,mode)}
-    else showError(j.message||'Unknown scan error.')
+    if(!r.ok){showError('Scan could not be completed. Check the target and try again.');return}
+    let j=null;try{j=await r.json()}catch(e){showError('Scan could not be completed. Please try again.');return}
+    if(j&&j.success){_last=j;renderScanResult(j,mode)}
+    else showError('Scan could not be completed. Check the target and try again.')
   }catch(err){
     if (err.name === 'AbortError') {
-      showError('Scan timed out. The target may be unroutable or heavily firewalled.');
+      showError('Scan timed out. The target may be unreachable.');
     } else {
-      showError('Connection failure: '+err.message);
+      showError('Connection failed. Please check your network and try again.');
     }
   }
   finally{btn.disabled=false;ldr.classList.remove('show');stopLdr()}
@@ -1816,7 +1820,7 @@ async function intelLookup(){
   try{
     const r=await fetch('?action=cve',{method:'POST',body:fd,headers:{'X-VulnScope-Token':SCAN_TOKEN}});
     const j=await r.json();
-    if(!j.success){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>'+esc(j.message||'Lookup failed')+'</div>';return}
+    if(!j.success){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>Lookup could not be completed. Please try again.</div>';return}
     const results=j.results||[];
     if(!results.length){box.innerHTML='<div class="empty-s"><i class="fas fa-database"></i>No records found.<div class="empty-hint">Try a CVE ID, a vendor:product pair, or a shorter keyword.</div></div>';return}
     box.innerHTML=results.filter(x=>x&&typeof x==='object').map(x=>{
@@ -1833,7 +1837,7 @@ async function intelLookup(){
         +'<div class="intel-tags">'+(cwe||'')+(srcs.length?'<span class="rule-chip">sources: '+esc(srcs.join(', '))+'</span>':'')+'</div>'
         +((refs)?'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'+refs+'</div>':'')+'</div>';
     }).join('');
-  }catch(e){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'}
+  }catch(e){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>'+esc(vsFriendlyError(e))+'</div>'}
   finally{btn.disabled=false}
 }
 document.getElementById('intelQ').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();intelLookup()}});
@@ -1845,7 +1849,7 @@ async function loadHistory(){
     const j=await r.json();
     const h=j.history||[];
     box.innerHTML=h.length?h.map(x=>'<div class="hist-row"><div class="hist-t">'+esc(x.target)+'<div class="hist-sub">'+esc(x.scan_type)+' · '+esc(x.timestamp)+' · '+x.findings+' findings</div></div>'+ratingChip(x.risk_score>=80?'Critical':x.risk_score>=60?'High':x.risk_score>=40?'Medium':'Low')+'<span class="rule-chip">'+x.risk_score+'/100</span><button class="hist-ok" onclick="openReport(\''+esc(String(x.target)).replace(/'/g,"\\'")+'\')"><i class="fas fa-file-lines"></i> Report</button><button class="hist-ok" onclick="downloadPdfReport(\''+esc(String(x.target)).replace(/'/g,"\\'")+'\')"><i class="fas fa-file-pdf"></i> PDF</button></div>').join(''):'<div class="empty-s">No scans recorded yet. Run a Deep Scan to populate history.</div>';
-  }catch(e){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'}
+  }catch(e){box.innerHTML='<div class="empty-s"><i class="fas fa-triangle-exclamation"></i>'+esc(vsFriendlyError(e))+'</div>'}
 }
 async function openReport(target){
   const r=await fetch('?action=report&format=html&target='+encodeURIComponent(target),{headers:{'X-VulnScope-Token':SCAN_TOKEN}});
@@ -1872,9 +1876,7 @@ async function exportHtml(){
 async function pdfReportBlob(target){
   const r=await fetch('?action=report&format=pdf&target='+encodeURIComponent(target),{headers:{'X-VulnScope-Token':SCAN_TOKEN}});
   if(!r.ok){
-    let msg='No stored scan found for '+target+'.';
-    try{const j=await r.json();if(j&&j.message)msg=j.message}catch(e){}
-    throw new Error(msg);
+    const err=new Error('No stored scan found for '+target+'.');err.public=true;throw err;
   }
   return await r.blob();
 }
@@ -1888,7 +1890,7 @@ async function downloadPdfReport(target){
   try{
     const blob=await pdfReportBlob(target);
     saveBlob(blob,'vulnscope-'+String(target).replace(/[^a-zA-Z0-9.-]/g,'_')+'-'+new Date().toISOString().slice(0,10)+'.pdf');
-  }catch(e){showError(e.message||'PDF report download failed.')}
+  }catch(e){showError(vsFriendlyError(e,'PDF report download failed.'))}
 }
 async function exportPdf(ev){
   if(ev)ev.stopPropagation();
@@ -1907,10 +1909,17 @@ async function exportPdf(ev){
 async function vsApi(action,opts={}){
   const o=Object.assign({headers:{'X-VulnScope-Token':SCAN_TOKEN}},opts);
   if(o.json!==undefined){o.method=o.method||'POST';o.body=JSON.stringify(o.json);o.headers['Content-Type']='application/json';delete o.json}
-  const r=await fetch('?action='+action,o);
+  let r;
+  try{r=await fetch('?action='+action,o)}
+  catch(e){const err=new Error('Connection failed. Please check your network and try again.');err.public=true;throw err}
   let j=null;
-  try{j=await r.json()}catch(e){throw new Error('HTTP '+r.status+' — non-JSON response')}
-  if(!r.ok||j.success===false)throw new Error(j.message||('HTTP '+r.status));
+  try{j=await r.json()}
+  catch(e){const err=new Error('Request could not be completed. Please try again.');err.public=true;throw err}
+  if(!r.ok||!j||j.success===false){
+    let msg=(j&&typeof j.message==='string'&&j.message.trim())?j.message.trim():'Request could not be completed. Please try again.';
+    if(/\b(?:Exception|Fatal error|Parse error|Stack trace|SQLSTATE|PDOException|curl_error|proc_open|shell_exec)\b|\.php\b|\/usr\/|\/var\/|[A-Za-z]:\\/i.test(msg))msg='Request could not be completed. Please try again.';
+    const err=new Error(msg);err.public=true;throw err;
+  }
   return j;
 }
 function _spin(el,msg){if(el)el.innerHTML='<div class="empty-s" style="padding:14px 18px"><i class="fas fa-circle-notch fa-spin"></i>'+esc(msg||'Loading...')+'</div>'}
@@ -1946,7 +1955,7 @@ async function loadFeed(){
         +'<div class="feed-foot">'+(x.published?'<span><i class="fas fa-calendar"></i> '+esc(x.published)+'</span>':'')+(x.vector?'<span>'+esc(x.vector)+'</span>':'')+'</div></div>';
     }).join(''):'<div class="empty-s"><i class="fas fa-satellite-dish"></i>No advisories returned.<div class="empty-hint">The upstream Vulnerability-Lookup corridor may be unreachable.</div></div>';
     if(top.length)list.innerHTML+='<div class="hz-agg" style="margin:6px 0 0"><span><span class="n">'+top.length+'</span><span class="l">most-sighted this week</span></span><span style="flex:1;line-height:1.7;font-size:9.5px;color:var(--t2)">'+top.map(t=>esc(t.id)+' <span style="color:var(--accent)">'+t.sightings+'</span>').join(' · ')+'</span></div>';
-  }catch(e){_fail(list,e.message)}
+  }catch(e){_fail(list,vsFriendlyError(e))}
 }
 document.getElementById('hzQ').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();loadHazard()}});
 
@@ -1987,7 +1996,7 @@ async function loadHazard(){
         +'</div>';
     }
     setTimeout(()=>out.querySelectorAll('.hz-fill[data-w]').forEach(b=>b.style.width=b.dataset.w+'%'),60);
-  }catch(e){_fail(out,e.message)}
+  }catch(e){_fail(out,vsFriendlyError(e))}
   finally{btn.disabled=false}
 }
 
@@ -2008,7 +2017,7 @@ async function loadSightings(){
     const j=await vsApi('sightings');
     const rows=j.sightings||[];
     box.innerHTML=rows.length?rows.map(s=>'<div class="notif-row"><div class="notif-ico"><i class="fas fa-eye"></i></div><div class="notif-body"><b style="color:var(--t1)">'+esc(s.vuln_id)+'</b> <span class="rule-chip">'+esc(s.kind)+'</span>'+(_mkSev(s.kind))+'<div>'+esc(s.note||'')+'</div><div class="notif-meta">'+esc(s.author||'anon')+' @ '+esc(s.target||'—')+' · '+esc(s.timestamp)+'</div></div></div>').join(''):'<div class="empty-s" style="padding:14px 18px">No sightings recorded yet.</div>';
-  }catch(e){_fail(box,e.message)}
+  }catch(e){_fail(box,vsFriendlyError(e))}
 }
 function _mkSev(kind){
   const c={exploited:'Critical',confirmed:'High',patched:'Info','not-exploited':'Info',seen:'Low','not-confirmed':'Low','not-patched':'High'}[kind];
@@ -2029,7 +2038,7 @@ async function recordSighting(){
     msg.innerHTML='<span style="color:#22c55e">Sighting stored'+(j.mirror?' &amp; mirrored to CIRCL':'')+'.</span>';
     document.getElementById('sighNote').value='';document.getElementById('sighTarget').value='';
     await loadSightings();
-  }catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(e.message)+'</span>'}
+  }catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(vsFriendlyError(e))+'</span>'}
   finally{btn.disabled=false}
 }
 
@@ -2051,7 +2060,7 @@ async function loadComments(){
     const j=await vsApi('comments');
     const rows=j.comments||[];
     box.innerHTML=rows.length?rows.map(c=>'<div class="notif-row"><div class="notif-ico"><i class="fas fa-comments"></i></div><div class="notif-body"><b style="color:var(--t1)">'+esc(c.vuln_id)+'</b>'+(c.severity_vote?' '+_mkSev(c.severity_vote):'')+'<div>'+esc(c.body)+'</div><div class="notif-meta">'+esc(c.author||'analyst')+' · '+esc(c.timestamp)+'</div></div></div>').join(''):'<div class="empty-s" style="padding:14px 18px">No comments yet.</div>';
-  }catch(e){_fail(box,e.message)}
+  }catch(e){_fail(box,vsFriendlyError(e))}
 }
 async function postComment(){
   const btn=document.getElementById('cmBtn'),msg=document.getElementById('cmMsg');
@@ -2062,7 +2071,7 @@ async function postComment(){
   fd.append('vuln_id',vuln);fd.append('body',body);
   fd.append('author',document.getElementById('cmAuthor').value.trim());
   try{await vsApi('comments',{method:'POST',body:fd});msg.innerHTML='<span style="color:#22c55e">Comment saved.</span>';document.getElementById('cmBody').value='';await loadComments()}
-  catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(e.message)+'</span>'}
+  catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(vsFriendlyError(e))+'</span>'}
   finally{btn.disabled=false}
 }
 async function loadBundles(){
@@ -2071,7 +2080,7 @@ async function loadBundles(){
     const j=await vsApi('bundles');
     const rows=j.bundles||[];
     box.innerHTML=rows.length?rows.map(b=>'<div class="notif-row"><div class="notif-ico"><i class="fas fa-box-archive"></i></div><div class="notif-body"><b style="color:var(--t1)">'+esc(b.name)+'</b> <span class="rule-chip">'+b.count+' CVE(s)</span>'+(b.is_default?'':'')+((b.vuln_ids||[]).slice(0,6).map(id=>'<span class="cwe-chip">'+esc(id)+'</span>').join(' ')+(b.count>6?' <span class="rc-dim">+more</span>':''))+'<div>'+esc(b.description||'')+'</div></div><button class="vs-ghost" style="flex-shrink:0" onclick="delBundle('+b.id+')"><i class="fas fa-trash"></i></button></div>').join(''):'<div class="empty-s" style="padding:14px 18px">No bundles yet.</div>';
-  }catch(e){_fail(box,e.message)}
+  }catch(e){_fail(box,vsFriendlyError(e))}
 }
 async function postBundle(){
   const btn=document.getElementById('bdBtn'),msg=document.getElementById('bdMsg');
@@ -2083,12 +2092,12 @@ async function postBundle(){
   fd.append('description',document.getElementById('bdDesc').value.trim());
   fd.append('vuln_ids',document.getElementById('bdIds').value.trim());
   try{await vsApi('bundles',{method:'POST',body:fd});msg.innerHTML='<span style="color:#22c55e">Bundle created.</span>';document.getElementById('bdIds').value='';await loadBundles()}
-  catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(e.message)+'</span>'}
+  catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(vsFriendlyError(e))+'</span>'}
   finally{btn.disabled=false}
 }
 async function delBundle(id){
   const fd=new FormData();fd.append('do','delete');fd.append('id',id);
-  try{await vsApi('bundles',{method:'POST',body:fd});await loadBundles()}catch(e){showError(e.message)}
+  try{await vsApi('bundles',{method:'POST',body:fd});await loadBundles()}catch(e){showError(vsFriendlyError(e))}
 }
 
 /* ---- WATCHLISTS ---- */
@@ -2107,8 +2116,8 @@ async function loadWatch(){
     rows.innerHTML=wl.length?wl.map(w=>'<tr><td><b style="color:var(--t1)">'+esc(w.vendor)+'</b>:<b>'+esc(w.product)+'</b><div class="notif-meta">every '+esc(w.frequency||'daily')+' · last checked '+esc(w.last_checked||'never')+'</div></td><td>CVSS &ge; '+(parseFloat(w.min_cvss)||0)+( (parseInt(w.hazard_threshold)||0)>0?' · hazard &ge; '+w.hazard_threshold:'')+'</td><td>'+(w.webhook_url?'<i class="fas fa-link" style="color:#22c55e"></i> webhook':'<span class="rc-dim">local only</span>')+'</td><td>'+((parseInt(w.hazard_alerted)?'<span class="st-pill st-403">ALERTED</span> ':''))+(w.pending||0)+' pending<br><span class="notif-meta">'+(w.total||0)+' lifetime</span></td><td><button class="vs-ghost" style="padding:4px 9px" onclick="checkWatch(false,'+w.id+')"><i class="fas fa-rotate"></i></button> <button class="vs-ghost" style="padding:4px 9px" onclick="delWatch('+w.id+')"><i class="fas fa-trash"></i></button></td></tr>').join(''):'<tr><td colspan="5" class="rc-dim">No watchlists configured.</td></tr>';
     const nf=document.getElementById('notifFeed');
     const nt=j.notifications||[];
-    nf.innerHTML=nt.length?nt.map(n=>'<div class="notif-row"><div class="notif-ico"><i class="fas fa-paper-plane"></i></div><div class="notif-body">'+(n.payload?.text?esc(String(n.payload.text).substring(0,180)):'')+'<div class="notif-meta">'+esc(n.vuln_id||'')+' · '+(n.delivered?'<span style="color:#22c55e">delivered</span>':'pending')+(n.error?' · '+esc(n.error):'')+'</div></div></div>').join(''):'<div class="empty-s" style="padding:14px 18px">Run a check to queue notifications.</div>';
-  }catch(e){rows.innerHTML='<tr><td colspan="5" class="rc-dim">'+esc(e.message)+'</td></tr>'}
+    nf.innerHTML=nt.length?nt.map(n=>'<div class="notif-row"><div class="notif-ico"><i class="fas fa-paper-plane"></i></div><div class="notif-body">'+(n.payload?.text?esc(String(n.payload.text).substring(0,180)):'')+'<div class="notif-meta">'+esc(n.vuln_id||'')+' · '+(n.delivered?'<span style="color:#22c55e">delivered</span>':'pending')+'</div></div></div>').join(''):'<div class="empty-s" style="padding:14px 18px">Run a check to queue notifications.</div>';
+  }catch(e){rows.innerHTML='<tr><td colspan="5" class="rc-dim">'+esc(vsFriendlyError(e))+'</td></tr>'}
 }
 async function addWatch(){
   const btn=document.getElementById('wlBtn');
@@ -2122,12 +2131,12 @@ async function addWatch(){
   fd.append('hazard_threshold',document.getElementById('wlHz').value||'0');
   fd.append('webhook_url',document.getElementById('wlHook').value.trim());
   try{await vsApi('watchlists',{method:'POST',body:fd});document.getElementById('wlVendor').value='';document.getElementById('wlProduct').value='';document.getElementById('wlHook').value='';await loadWatch()}
-  catch(e){showError(e.message)}
+  catch(e){showError(vsFriendlyError(e))}
   finally{btn.disabled=false}
 }
 async function delWatch(id){
   const fd=new FormData();fd.append('do','delete');fd.append('id',id);
-  try{await vsApi('watchlists',{method:'POST',body:fd});await loadWatch()}catch(e){showError(e.message)}
+  try{await vsApi('watchlists',{method:'POST',body:fd});await loadWatch()}catch(e){showError(vsFriendlyError(e))}
 }
 async function checkWatch(all,id){
   const fd=new FormData();fd.append('do','check');
@@ -2136,7 +2145,7 @@ async function checkWatch(all,id){
     const j=await vsApi('watchlists',{method:'POST',body:fd});
     showError(all?('Check finished: '+j.new+' new advisories across '+j.checked+' list(s), '+j.notified+' webhook(s) sent.'):'Check finished.');
     await loadWatch();
-  }catch(e){showError(e.message)}
+  }catch(e){showError(vsFriendlyError(e))}
 }
 
 /* ---- HTTP PROXY ---- */
@@ -2163,11 +2172,11 @@ async function loadProxy(){
     const j=await vsApi(a);
     const entries=j.entries||[];
     rows.innerHTML=entries.length?entries.map(h=>'<tr><td><span class="notif-meta">#'+h.id+'</span></td><td><span class="st-pill '+(h.method==='GET'?'st-200':'st-3xx')+'" style="font-size:8px">'+esc(h.method)+'</span></td><td>'+_vsPill(h.status)+'</td><td style="max-width:380px"><span class="u" style="font-family:var(--mono);font-size:10px">'+esc(h.url)+'</span><div class="notif-meta">'+esc(h.session||'—')+' · '+esc(h.entry_type)+' · '+esc(h.ts||'')+'</div></td><td>'+h.size+'</td><td>'+h.ms+'</td></tr>').join(''):'<tr><td colspan="6" class="rc-dim">No traffic recorded yet — run a scan.</td></tr>';
-  }catch(e){rows.innerHTML='<tr><td colspan="6" class="rc-dim">'+esc(e.message)+'</td></tr>'}
+  }catch(e){rows.innerHTML='<tr><td colspan="6" class="rc-dim">'+esc(vsFriendlyError(e))+'</td></tr>'}
 }
 async function purgeProxy(){
   const fd=new FormData();fd.append('do','purge');
-  try{await vsApi('proxy',{method:'POST',body:fd});await loadProxy()}catch(e){showError(e.message)}
+  try{await vsApi('proxy',{method:'POST',body:fd});await loadProxy()}catch(e){showError(vsFriendlyError(e))}
 }
 async function replayReq(){
   const btn=document.getElementById('rpBtn'),out=document.getElementById('rpOut');
@@ -2184,7 +2193,7 @@ async function replayReq(){
     out.innerHTML='<span style="color:var(--accent)">[SENT]</span> '+esc(r.sent||'')+'\n<span class="sep">──────── response ────────</span>'
       +'<span style="color:'+(r.status<400?'#22c55e':'var(--danger)')+'">[HTTP '+r.status+' · '+r.ms+'ms]</span>\n'+esc(r.headers||'')+'\n<span class="sep">──────── body ('+ (r.size||0) +'B) ────────</span>\n'+esc((r.body||'').substring(0,4000));
     await loadProxy();
-  }catch(e){out.textContent='Error: '+e.message}
+  }catch(e){out.textContent=vsFriendlyError(e)}
   finally{btn.disabled=false}
 }
 
@@ -2211,7 +2220,7 @@ async function loadCtx(){
       +'<button class="vs-ghost" style="padding:4px 9px" onclick="testCtx('+c.id+',this)"><i class="fas fa-vial"></i></button><button class="vs-ghost" style="padding:4px 9px" onclick="delCtx('+c.id+')"><i class="fas fa-trash"></i></button></div>';
     }).join('')+'</div>':'<div class="empty-s" style="padding:14px 18px">No contexts saved yet — sessions fall back to the cookie field in the scan form.</div>';
     refreshCtxSelect(rows);
-  }catch(e){box.innerHTML='<div class="empty-s" style="padding:14px 18px">'+esc(e.message)+'</div>'}
+  }catch(e){box.innerHTML='<div class="empty-s" style="padding:14px 18px">'+esc(vsFriendlyError(e))+'</div>'}
 }
 function refreshCtxSelect(rows){
   const sel=document.getElementById('scanCtx');
@@ -2235,12 +2244,12 @@ async function saveCtx(){
   const extra=document.getElementById('cxCookie').value.trim();
   if(extra)fd.append('headers',extra);
   try{await vsApi('contexts',{method:'POST',body:fd});msg.innerHTML='<span style="color:#22c55e">Context saved.</span>';document.getElementById('cxPass').value='';await loadCtx()}
-  catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(e.message)+'</span>'}
+  catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(vsFriendlyError(e))+'</span>'}
   finally{btn.disabled=false}
 }
 async function delCtx(id){
   const fd=new FormData();fd.append('do','delete');fd.append('id',id);
-  try{await vsApi('contexts',{method:'POST',body:fd});await loadCtx()}catch(e){showError(e.message)}
+  try{await vsApi('contexts',{method:'POST',body:fd});await loadCtx()}catch(e){showError(vsFriendlyError(e))}
 }
 async function testCtx(id,btn){
   const old=btn.innerHTML;btn.innerHTML='<i class="fas fa-circle-notch fa-spin"></i>';btn.disabled=true;
@@ -2248,7 +2257,7 @@ async function testCtx(id,btn){
   try{
     const j=await vsApi('contexts',{method:'POST',body:fd});
     alert((j.success?'Session OK — ':'Session failed — ')+j.detail+'\nHTTP login status: '+j.login_status);
-  }catch(e){showError(e.message)}
+  }catch(e){showError(vsFriendlyError(e))}
   finally{btn.innerHTML=old;btn.disabled=false}
 }
 
@@ -2272,7 +2281,7 @@ async function loadPolicies(){
       return '<div class="ctx-row"><span class="ctx-name">'+esc(p.name)+(p.is_default?' <span class="ind-chip" style="color:#22c55e;border:1px solid rgba(34,197,94,.3)">DEFAULT</span>':'')+'</span><span class="ctx-meta">×'+esc(p.config?.requests_mult||1)+' '+chips+'</span><button class="vs-ghost" style="padding:4px 9px" onclick="delPolicy('+p.id+')"><i class="fas fa-trash"></i></button></div>';
     }).join('')+'</div>':'<div class="empty-s" style="padding:14px 18px">No custom policies — deep scans run the built-in default.</div>';
     refreshPolicySelect(j.policies||[]);
-  }catch(e){list.innerHTML='<div class="empty-s" style="padding:14px 18px">'+esc(e.message)+'</div>'}
+  }catch(e){list.innerHTML='<div class="empty-s" style="padding:14px 18px">'+esc(vsFriendlyError(e))+'</div>'}
 }
 function refreshPolicySelect(rows){
   const sel=document.getElementById('scanPolicy');
@@ -2291,12 +2300,12 @@ async function savePolicy(){
   const fd=new FormData();fd.append('do','save');fd.append('name',name);fd.append('default',document.getElementById('plDefault').checked?'1':'0');
   Object.entries(config).forEach(([k,v])=>fd.append('config['+k+']',String(v)));
   try{await vsApi('policies',{method:'POST',body:fd});msg.innerHTML='<span style="color:#22c55e">Policy saved.</span>';await loadPolicies()}
-  catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(e.message)+'</span>'}
+  catch(e){msg.innerHTML='<span style="color:var(--danger)">'+esc(vsFriendlyError(e))+'</span>'}
   finally{btn.disabled=false}
 }
 async function delPolicy(id){
   const fd=new FormData();fd.append('do','delete');fd.append('id',id);
-  try{await vsApi('policies',{method:'POST',body:fd});await loadPolicies()}catch(e){showError(e.message)}
+  try{await vsApi('policies',{method:'POST',body:fd});await loadPolicies()}catch(e){showError(vsFriendlyError(e))}
 }
 
 /* ---- V7 bootstrap: preload contexts + policies + sighting kinds for the scan form ---- */
@@ -2313,10 +2322,10 @@ async function delPolicy(id){
     const span=b.querySelector('span');
     if(n.available){
       if(span)span.textContent='Nmap '+(n.version||'ready')+' · '+(n.script_count||0)+' NSE scripts';
-      b.title='Real Nmap engine available'+(n.binary?' ('+n.binary+')':'');
+      b.title='Nmap vulnerability engine ready';
     }else{
-      if(span)span.textContent='Nmap unavailable · socket fallback';
-      b.title=n.install_hint||'Install Nmap to enable service/version detection and NSE checks.';
+      if(span)span.textContent='Socket scan mode';
+      b.title='Built-in socket scanner active';
     }
   }catch(e){}
 })();

@@ -72,7 +72,8 @@ function vs_record_sighting(string $vuln_id, string $kind, string $target = '', 
             $stmt->execute([$vuln_id, $kind, $target, $author ?: 'analyst', $note]);
             $stored = true;
         } catch (Throwable $e) {
-            return ['ok' => false, 'error' => 'Storage failed: ' . $e->getMessage()];
+            error_log('Sighting save: ' . $e->getMessage());
+            return ['ok' => false, 'error' => 'Sighting could not be stored.'];
         }
     }
 
@@ -166,7 +167,8 @@ function vs_add_comment(string $vuln_id, string $body, string $author = '', stri
         );
         $stmt->execute([$vuln_id, $author ?: 'analyst', $body, $severity_vote !== '' ? $severity_vote : null]);
     } catch (Throwable $e) {
-        return ['ok' => false, 'error' => 'Storage failed: ' . $e->getMessage()];
+        error_log('Comment save: ' . $e->getMessage());
+        return ['ok' => false, 'error' => 'Comment could not be saved.'];
     }
     return ['ok' => true];
 }
@@ -234,7 +236,8 @@ function vs_create_bundle(string $name, string $description, $vuln_ids): array
         $stmt->execute([$name, trim($description), $ids_json]);
         return ['ok' => true, 'id' => (int)$pdo->lastInsertId()];
     } catch (Throwable $e) {
-        return ['ok' => false, 'error' => 'Storage failed: ' . $e->getMessage()];
+        error_log('Bundle create: ' . $e->getMessage());
+        return ['ok' => false, 'error' => 'Bundle could not be created.'];
     }
 }
 
@@ -284,7 +287,8 @@ function vs_bundle_modify(int $bundle_id, ?array $add, ?array $remove, ?string $
         $stmt->execute([json_encode($ids), $description, $bundle_id]);
         return ['ok' => true, 'vuln_ids' => $ids];
     } catch (Throwable $e) {
-        return ['ok' => false, 'error' => $e->getMessage()];
+        error_log('Bundle update: ' . $e->getMessage());
+        return ['ok' => false, 'error' => 'Bundle could not be updated.'];
     }
 }
 

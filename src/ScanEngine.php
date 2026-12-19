@@ -118,7 +118,9 @@ function vs_pick_web_port(array $ports, ?int $forced = null): array
     if ($forced !== null && $forced > 0) {
         return [$forced, in_array($forced, [443, 8443, 9443], true)];
     }
-    $preferred = [80, 443, 8080, 8443, 8008, 8888, 3000, 5000, 8000, 9000, 9090];
+    // Prefer HTTPS when the host serves TLS: modern sites redirect HTTP to it
+    // (and CDN/WAF challenge pages on port 80 hide the real application).
+    $preferred = [443, 80, 8443, 8080, 8008, 8888, 3000, 5000, 8000, 9000, 9090];
     foreach ($preferred as $candidate) {
         foreach ($ports as $p) {
             if ((string)($p['port'] ?? '') === (string)$candidate && strtolower((string)($p['state'] ?? 'open')) === 'open') {
@@ -255,7 +257,8 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
         $opts['cookie'] = $auth['cookie'];
         $authMeta       = $auth['meta'];
     } catch (Throwable $e) {
-        $authMeta = ['context' => 'manual', 'auth_type' => 'none', 'login' => 'error: ' . $e->getMessage()];
+        error_log('Scan auth resolve: ' . $e->getMessage());
+        $authMeta = ['context' => 'manual', 'auth_type' => 'none', 'login' => ''];
     }
     try {
         $policy = vs_policy_resolve($opts['policy'] ?? 'default');
@@ -281,7 +284,7 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
         'timeout'  => $profileName === 'quick' ? 120 : 240,
     ];
     $recon = ($opts['skip_recon'] ?? false)
-        ? ['ports' => [], 'errors' => [], 'host' => $host, 'ip' => $ip, 'nmap' => null]
+        ? ['ports' => [], 'host' => $host, 'ip' => $ip, 'nmap' => null]
         : vs_module1_recon($host, $ip, $nmapOpts);
     $stages['recon'] = ['duration_ms' => (int)((microtime(true) - $reconStart) * 1000), 'ports' => count($recon['ports'] ?? [])];
 
@@ -333,25 +336,31 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
     $cveFindings = [];
     $nseFindings = [];
     $enrichedPorts = $recon['ports'] ?? [];
-    $intelError = null;
     $intelMeta = [];
     try {
-        [$cveFindings, $enrichedPorts, $intelMeta] = vs_correlate_cves($recon['ports'] ?? [], $ip);
+        // Include real technologies identified by the spider (HTTP headers /
+        // markup) so product-level CVE intel still runs when the CDN/WAF
+        // degrades Nmap service fingerprinting to tcpwrapped.
+        [$cveFindings, $enrichedPorts, $intelMeta] = vs_correlate_cves(
+            $recon['ports'] ?? [],
+            $ip,
+            $spider['technologies'] ?? []
+        );
     } catch (Throwable $e) {
-        $intelError = $e->getMessage();
+        error_log('Deep scan CVE correlation: ' . $e->getMessage());
     }
     // Findings confirmed directly by Nmap NSE vulnerability scripts.
     try {
         $nseFindings = !empty($recon['nmap']) ? vs_nse_findings($recon['nmap']) : [];
         if ($nseFindings) { enrich_findings_intel($nseFindings); }
     } catch (Throwable $e) {
-        $intelError = $intelError ?: ('NSE parse: ' . $e->getMessage());
+        error_log('Deep scan NSE parse: ' . $e->getMessage());
     }
     // Vulnerability-Lookup metadata for the highest-signal CVEs.
     try {
         vl_enrich_findings($cveFindings, 6);
     } catch (Throwable $e) {
-        $intelError = $intelError ?: $e->getMessage();
+        error_log('Deep scan VL enrichment: ' . $e->getMessage());
     }
     $stages['intel'] = [
         'duration_ms' => (int)((microtime(true) - $intelStart) * 1000),
@@ -434,7 +443,6 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
             'duration_ms'    => (int)((microtime(true) - $t0) * 1000),
             'cookie_used'    => $cookie !== '',
             'safe_mode'      => $safeMode,
-            'intel_error'    => $intelError,
         ],
         'severity_distribution' => $dist,
         'scan_stages'  => $stages,
@@ -472,7 +480,7 @@ function vs_deep_scan(string $host, string $ip, array $opts = []): array
         }
     }
 
-    return $response;
+    return vs_scrub_scan_data($response);
 }
 
 /** Recent scan history for the dashboard. */
@@ -526,7 +534,7 @@ function vs_latest_scan(string $target): ?array
     if (!$row) {
         return null;
     }
-    $intel = json_decode((string)$row['intelligence_data'], true) ?: [];
+    $intel = vs_scrub_scan_data(json_decode((string)$row['intelligence_data'], true) ?: []);
     $findings = json_decode((string)$row['vulnerabilities'], true) ?: [];
     $ports = json_decode((string)$row['nmap_output'], true) ?: [];
     if (isset($ports['ports']) && is_array($ports['ports'])) {
@@ -538,7 +546,7 @@ function vs_latest_scan(string $target): ?array
         static fn($port) => is_array($port) && isset($port['port'])
     ));
     $scanType = $intel['scan_type'] ?? (isset($intel['recon']) ? 'full' : 'legacy');
-    return [
+    return vs_scrub_scan_data([
         'target'       => $row['target'],
         'ip'           => $row['ip_address'],
         'risk_score'   => (int)$row['risk_score'],
@@ -547,7 +555,7 @@ function vs_latest_scan(string $target): ?array
         'findings'     => is_array($findings) ? $findings : [],
         'ports'        => $ports,
         'intelligence' => is_array($intel) ? $intel : [],
-    ];
+    ]);
 }
 
 /** SARIF 2.1.0 report (GitHub code-scanning / CI friendly). */

@@ -426,7 +426,7 @@ function vs_nmap_safe_scripts(): string
     return $cached;
 }
 
-/** Public status block for the dashboard / API. */
+/** Internal engine status (may include deployment diagnostics). */
 function vs_nmap_status(): array
 {
     $binary = vs_nmap_binary();
@@ -443,6 +443,23 @@ function vs_nmap_status(): array
             : (DIRECTORY_SEPARATOR === '\\'
                 ? 'Nmap was not found. Install it with "winget install Insecure.Nmap" (or the official installer), then restart PHP/your shell; or run VulnScope Pro with Docker, which bundles Nmap; or set NMAP_PATH to nmap.exe. Without Nmap the scanner uses the labelled PHP socket fallback.'
                 : 'Nmap was not found. Install it with "apt-get install nmap" (or your package manager) or set NMAP_PATH; the Docker image bundles Nmap. Without Nmap the scanner uses the labelled PHP socket fallback.'),
+    ];
+}
+
+/**
+ * Public engine status. Deliberately omits binary paths, install commands and
+ * process diagnostics: the browser only needs to know whether the engine is
+ * usable.
+ */
+function vs_nmap_status_public(): array
+{
+    $status = vs_nmap_status();
+    return [
+        'available'    => (bool)$status['available'],
+        'engine'       => (string)$status['engine'],
+        'version'      => (string)($status['version'] ?? ''),
+        'script_count' => (int)$status['script_count'],
+        'enabled'      => (bool)$status['enabled'],
     ];
 }
 
@@ -536,6 +553,300 @@ function vs_cpe_has_version(string $cpe): bool
         return false;
     }
     return $version !== '' && $version !== '*' && strtolower($version) !== 'any';
+}
+
+/**
+ * Resolve every IPv4 address for a hostname. Used only for bounded
+ * fingerprint retries against the same authorized target.
+ */
+function vs_nmap_resolve_ipv4(string $host): array
+{
+    $host = trim($host);
+    if ($host === '') return [];
+    if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) return [$host];
+    if (filter_var($host, FILTER_VALIDATE_IP)) return [];
+    $ips = [];
+    $records = @dns_get_record($host, DNS_A);
+    if (is_array($records)) {
+        foreach ($records as $rec) {
+            $ip = (string)($rec['ip'] ?? '');
+            if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) $ips[] = $ip;
+        }
+    }
+    if (!$ips) {
+        $list = @gethostbynamel($host);
+        if (is_array($list)) {
+            foreach ($list as $ip) {
+                if (is_string($ip) && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) $ips[] = $ip;
+            }
+        }
+    }
+    return array_values(array_unique($ips));
+}
+
+/** Does this open port still lack any usable service fingerprint? */
+function vs_nmap_port_needs_fingerprint(array $port): bool
+{
+    $state = strtolower((string)($port['state'] ?? ''));
+    if ($state !== 'open' && $state !== 'open|filtered') return false;
+    $product = trim((string)($port['product'] ?? ''));
+    $hasCpe = !empty($port['cpe']) || !empty($port['cpes']);
+    if ($product !== '' || $hasCpe) return false;
+    $service = strtolower((string)($port['service'] ?? ''));
+    $num = (int)($port['port'] ?? 0);
+    if (in_array($service, ['', 'unknown', 'tcpwrapped'], true)) return true;
+    return in_array($num, [80, 443, 3000, 5000, 8000, 8008, 8080, 8443, 8888, 9000, 9090], true);
+}
+
+/** Does this port carry any real service/product observation from Nmap? */
+function vs_nmap_port_has_observed_service(array $port): bool
+{
+    $state = strtolower((string)($port['state'] ?? ''));
+    if ($state !== 'open' && $state !== 'open|filtered') return false;
+    $product = trim((string)($port['product'] ?? ''));
+    $hasCpe = !empty($port['cpe']) || !empty($port['cpes']);
+    if ($product !== '' || $hasCpe) return true;
+    $service = strtolower(trim((string)($port['service'] ?? '')));
+    return !in_array($service, ['', 'unknown', 'tcpwrapped'], true);
+}
+
+/**
+ * Focused Nmap probe against one resolved address.
+ *
+ * With `$scripts` set, the same bounded pass also runs the requested NSE set
+ * against that edge. Virtual-hosted targets get explicit HTTP Host/SNI values
+ * so probing an A record still evaluates the authorized hostname.
+ *
+ * @return array{ports:array,scripts:array}
+ */
+function vs_nmap_probe_fingerprint(
+    string $ip,
+    array $ports,
+    string $binary,
+    int $timeout = 15,
+    string $scripts = '',
+    string $scriptHost = '',
+    int $scriptTimeout = 12
+): array {
+    $list = [];
+    foreach ($ports as $p) {
+        $num = (string)($p['port'] ?? '');
+        if (preg_match('/^\d+$/', $num)) $list[] = $num;
+    }
+    $list = array_slice(array_values(array_unique($list)), 0, 24);
+    if (!$list) return [];
+
+    $args = [
+        $binary, '-n', '-Pn', '-T5', '--reason', '-sT', '-sV',
+        '--version-intensity', '9',
+        '--max-retries', '1',
+    ];
+    $runScripts = '';
+    if ($scripts !== '') {
+        $runScripts = vs_nmap_filter_scripts($scripts);
+    }
+    if ($runScripts === '') {
+        $args[] = '--host-timeout';
+        $args[] = max(5, $timeout) . 's';
+    } else {
+        // A host timeout aborts the whole host mid-NSE and drops collected
+        // script output on some Nmap builds; bound scripts individually and
+        // rely on the process wall-clock cap below instead.
+        if ($scriptHost !== '' && !filter_var($scriptHost, FILTER_VALIDATE_IP)) {
+            $safeHost = preg_replace('/[^A-Za-z0-9.\-]/', '', $scriptHost);
+            if ($safeHost !== '') {
+                $args[] = '--script-args';
+                $args[] = 'http.host=' . $safeHost . ',tls.servername=' . $safeHost;
+            }
+        }
+        $args[] = '--script';
+        $args[] = $runScripts;
+        $args[] = '--script-timeout';
+        $args[] = max(3, min(30, $scriptTimeout)) . 's';
+    }
+    $args[] = '--open';
+    $args[] = '-p';
+    $args[] = implode(',', $list);
+    $args[] = '-oX';
+    $args[] = '-';
+    $args[] = $ip;
+
+    $runTimeout = $runScripts !== '' ? max(45, $timeout + 35) : $timeout + 8;
+    $run = vs_proc_run($args, $runTimeout);
+    if (strpos($run['stdout'], '<nmaprun') === false) return [];
+    try {
+        $parsed = vs_nmap_parse_xml($run['stdout']);
+    } catch (Throwable $e) {
+        return [];
+    }
+    return [
+        'ports'   => is_array($parsed['ports'] ?? null) ? $parsed['ports'] : [],
+        'scripts' => is_array($parsed['scripts'] ?? null) ? $parsed['scripts'] : [],
+    ];
+}
+
+/** Merge real fingerprint fields from a bounded retry into the primary scan. */
+function vs_nmap_apply_fingerprint(array &$scan, array $probePorts): bool
+{
+    $usable = [];
+    foreach ($probePorts as $pp) {
+        if (!is_array($pp) || !vs_nmap_port_has_observed_service($pp)) continue;
+        $key = (string)($pp['port'] ?? '');
+        if ($key !== '') $usable[$key] = $pp;
+    }
+    if (!$usable) return false;
+
+    $applied = false;
+    $merge = function (array &$port) use ($usable, &$applied): void {
+        $key = (string)($port['port'] ?? '');
+        if ($key === '' || !isset($usable[$key])) return;
+        $src = $usable[$key];
+        if (!vs_nmap_port_needs_fingerprint($port)) return;
+        $before = $port;
+        foreach (['service', 'product', 'version', 'extrainfo', 'tunnel', 'method', 'conf', 'cpe', 'cpes'] as $field) {
+            if (!isset($src[$field]) || $src[$field] === '' || $src[$field] === []) continue;
+            if (in_array($field, ['product', 'version', 'extrainfo', 'service', 'tunnel', 'method', 'conf'], true)) {
+                $port[$field] = (string)$src[$field];
+            } else {
+                $port[$field] = $src[$field];
+            }
+        }
+        if ($port !== $before) $applied = true;
+    };
+
+    if (!empty($scan['ports']) && is_array($scan['ports'])) {
+        foreach ($scan['ports'] as &$port) {
+            if (is_array($port)) $merge($port);
+        }
+        unset($port);
+    }
+    if (!empty($scan['hosts']) && is_array($scan['hosts'])) {
+        foreach ($scan['hosts'] as &$host) {
+            if (!is_array($host) || empty($host['ports']) || !is_array($host['ports'])) continue;
+            foreach ($host['ports'] as &$port) {
+                if (is_array($port)) $merge($port);
+            }
+            unset($port);
+        }
+        unset($host);
+    }
+    return $applied;
+}
+
+/** True when NSE output is only an engine/script failure diagnostic. */
+function vs_nmap_script_failed(string $output): bool
+{
+    return (bool)preg_match('/^\s*(?:ERROR|Failed to|Script execution failed)/i', $output);
+}
+
+/** Rank NSE outputs so informative results win over negative/error retries. */
+function vs_nmap_script_rank(string $output): int
+{
+    $output = trim($output);
+    if ($output === '' || vs_nmap_script_failed($output)) return 0;
+    if (preg_match(
+        '/\bNOT\s+VULNERABLE\b|\bnot vulnerable\b|\bnot\s+(?:enabled|allowed|supported|accepted)\b|'
+        . '\b(?:does not|doesn\'t|do not|don\'t)\s+(?:allow|support|accept)\b|'
+        . '\bno (?:accounts?|users?|logins?|vulnerabilities|issues)\b|couldn\'t find|could not find|'
+        . 'nothing found|anonymous ftp login (?:denied|not allowed)|login (?:denied|failed)/i',
+        $output
+    )) {
+        return 1;
+    }
+    return 2;
+}
+
+/** De-duplicate NSE script records by id, keeping the most informative output. */
+function vs_nmap_merge_scripts(array $existing, array $incoming): array
+{
+    $out = [];
+    $index = [];
+    foreach ($existing as $script) {
+        if (!is_array($script)) continue;
+        $id = strtolower(trim((string)($script['id'] ?? '')));
+        $output = (string)($script['output'] ?? '');
+        if ($id === '' || $output === '' || vs_nmap_script_failed($output) || isset($index[$id])) continue;
+        $index[$id] = count($out);
+        $out[] = $script;
+    }
+    foreach ($incoming as $script) {
+        if (!is_array($script)) continue;
+        $id = strtolower(trim((string)($script['id'] ?? '')));
+        $output = (string)($script['output'] ?? '');
+        if ($id === '' || $output === '' || vs_nmap_script_failed($output)) continue;
+        if (!isset($index[$id])) {
+            $index[$id] = count($out);
+            $out[] = $script;
+            continue;
+        }
+        $current = $out[$index[$id]];
+        if (vs_nmap_script_rank($output) > vs_nmap_script_rank((string)($current['output'] ?? ''))) {
+            $out[$index[$id]] = $script;
+        }
+    }
+    return $out;
+}
+
+/** Merge port and host-level NSE scripts from a fallback probe into the scan. */
+function vs_nmap_merge_probe_scripts(array &$scan, array $probe): bool
+{
+    $incomingByPort = [];
+    foreach (($probe['ports'] ?? []) as $pp) {
+        if (!is_array($pp) || empty($pp['scripts']) || !is_array($pp['scripts'])) continue;
+        $key = (string)($pp['port'] ?? '');
+        if ($key === '') continue;
+        $incomingByPort[$key] = array_merge($incomingByPort[$key] ?? [], $pp['scripts']);
+    }
+    $incomingHostScripts = is_array($probe['scripts'] ?? null) ? $probe['scripts'] : [];
+    if (!$incomingByPort && !$incomingHostScripts) return false;
+
+    $changed = false;
+    $mergePort = function (array &$port) use ($incomingByPort, &$changed): void {
+        $key = (string)($port['port'] ?? '');
+        if ($key === '' || !isset($incomingByPort[$key])) return;
+        $before = is_array($port['scripts'] ?? null) ? $port['scripts'] : [];
+        $after = vs_nmap_merge_scripts($before, $incomingByPort[$key]);
+        if ($after !== $before) {
+            $port['scripts'] = $after;
+            $changed = true;
+        }
+    };
+
+    if (!empty($scan['ports']) && is_array($scan['ports'])) {
+        foreach ($scan['ports'] as &$port) {
+            if (is_array($port)) $mergePort($port);
+        }
+        unset($port);
+    }
+    if (!empty($scan['hosts']) && is_array($scan['hosts'])) {
+        foreach ($scan['hosts'] as &$host) {
+            if (!is_array($host)) continue;
+            if (!empty($host['ports']) && is_array($host['ports'])) {
+                foreach ($host['ports'] as &$port) {
+                    if (is_array($port)) $mergePort($port);
+                }
+                unset($port);
+            }
+            if ($incomingHostScripts) {
+                $before = is_array($host['scripts'] ?? null) ? $host['scripts'] : [];
+                $after = vs_nmap_merge_scripts($before, $incomingHostScripts);
+                if ($after !== $before) {
+                    $host['scripts'] = $after;
+                    $changed = true;
+                }
+            }
+        }
+        unset($host);
+    }
+    if ($incomingHostScripts) {
+        $before = is_array($scan['scripts'] ?? null) ? $scan['scripts'] : [];
+        $after = vs_nmap_merge_scripts($before, $incomingHostScripts);
+        if ($after !== $before) {
+            $scan['scripts'] = $after;
+            $changed = true;
+        }
+    }
+    return $changed;
 }
 
 /**
@@ -641,14 +952,11 @@ function vs_nmap_scan(string $target, array $opts = []): array
     // Build the command as an argv array. No shell is involved on the
     // proc_open() path, so validated targets cannot inject commands.
     //
-    // Nmap automatically falls back to a TCP connect scan when it is not root,
-    // but make that explicit when the PHP process is demonstrably unprivileged
-    // (Docker/Render run Apache as www-data). OS detection is root-only.
+    // Always use a TCP connect scan (-sT) so this behaves identically on
+    // unprivileged Render workers and privileged/root test environments.
+    // OS detection remains root-only.
     $unprivileged = function_exists('posix_geteuid') && posix_geteuid() !== 0;
-    $args = [$binary, '-Pn', '-T4', '--reason'];
-    if ($unprivileged) {
-        $args[] = '-sT';
-    }
+    $args = [$binary, '-Pn', '-T5', '--reason', '-sT'];
     if ($profile === 'fast') {
         $args[] = '-sV';
         $args[] = '--version-intensity';
@@ -680,7 +988,7 @@ function vs_nmap_scan(string $target, array $opts = []): array
         $args[] = '--script';
         $args[] = $scripts;
         $args[] = '--script-timeout';
-        $args[] = $profile === 'vuln' ? '45s' : '30s';
+        $args[] = $profile === 'vuln' ? '20s' : '30s';
     }
     if (!empty($opts['os'])) {
         if ($unprivileged) {
@@ -752,6 +1060,68 @@ function vs_nmap_scan(string $target, array $opts = []): array
         $result['errors'][] = 'Nmap did not return XML (exit ' . $run['code'] . ').';
         if ($run['stdout'] !== '') {
             $result['warnings'][] = substr(trim($run['stdout']), 0, 500);
+        }
+    }
+
+    // CDN edges sometimes accept TCP and immediately close Nmap's idle NULL
+    // probe, leaving service/product/CPE empty ("tcpwrapped"). Retry bounded
+    // focused fingerprint passes against other A records for the same
+    // authorized hostname; only real fields observed by Nmap are merged.
+    // Once a responsive edge is found, run the requested NSE set there too so
+    // vuln scripts execute with proper service/SSL recognition instead of
+    // degrading on the uncooperative edge.
+    if ($binary !== null && !empty($result['ports'])) {
+        $needs = array_values(array_filter($result['ports'], 'vs_nmap_port_needs_fingerprint'));
+        if ($needs) {
+            $seenIps = [];
+            foreach (($result['hosts'] ?? []) as $h) {
+                foreach (($h['addresses'] ?? []) as $a) {
+                    $addr = (string)($a['addr'] ?? '');
+                    if ($addr !== '') $seenIps[$addr] = true;
+                }
+            }
+            $candidates = [];
+            foreach (vs_nmap_resolve_ipv4($target) as $ip) {
+                if (!isset($seenIps[$ip])) $candidates[] = $ip;
+            }
+            $responsive = null;
+            $tried = 0;
+            foreach ($candidates as $ip) {
+                if ($tried >= 3) break;
+                if ((microtime(true) - $started) > 225) break;
+                $tried++;
+                $probe = vs_nmap_probe_fingerprint($ip, $needs, $binary, 20);
+                if (empty($probe['ports'])) continue;
+                $useful = false;
+                foreach ($probe['ports'] as $pp) {
+                    if (is_array($pp) && vs_nmap_port_has_observed_service($pp)) {
+                        $useful = true;
+                        break;
+                    }
+                }
+                if (!$useful) continue;
+                $responsive = ['ip' => $ip, 'probe' => $probe];
+                break;
+            }
+            if ($responsive !== null) {
+                vs_nmap_apply_fingerprint($result, $responsive['probe']['ports']);
+                $elapsed = microtime(true) - $started;
+                if ($scripts !== '' && !$disableScripts && $elapsed < 195) {
+                    $nseProbe = vs_nmap_probe_fingerprint(
+                        $responsive['ip'],
+                        $needs,
+                        $binary,
+                        35,
+                        $scripts,
+                        $target,
+                        10
+                    );
+                    if (!empty($nseProbe['ports']) || !empty($nseProbe['scripts'])) {
+                        vs_nmap_apply_fingerprint($result, $nseProbe['ports']);
+                        vs_nmap_merge_probe_scripts($result, $nseProbe);
+                    }
+                }
+            }
         }
     }
 
@@ -1018,14 +1388,61 @@ function vs_nmap_merge_fallback(array $base, array $fallback): array
     return $base;
 }
 
-/** Strip the raw XML before embedding Nmap detail in API responses. */
+/**
+ * Drop NSE records whose only output is an engine/script failure. These are
+ * diagnostics, not scan results, and must never reach the browser or reports.
+ */
+function vs_nmap_public_scripts(array $scripts): array
+{
+    return array_values(array_filter($scripts, static function ($script): bool {
+        if (!is_array($script)) {
+            return false;
+        }
+        $output = (string)($script['output'] ?? '');
+        return !vs_nmap_script_failed($output);
+    }));
+}
+
+/**
+ * Recursively strip engine internals (commands, binary paths, stderr/stdout,
+ * warnings, errors and stored intel failures) from scan-shaped data.
+ *
+ * Used both for fresh responses and for reports/caches written by older
+ * versions, which may still contain the raw Nmap command line.
+ */
+function vs_scrub_scan_data(array $data): array
+{
+    $privateKeys = [
+        'xml', 'command', 'errors', 'error', 'warnings', 'binary', 'nmap_args',
+        'stderr', 'stdout', 'exit_code', 'install_hint', 'intel_error',
+    ];
+    foreach ($data as $key => $value) {
+        $normalized = strtolower((string)$key);
+        if (in_array($normalized, $privateKeys, true)) {
+            unset($data[$key]);
+            continue;
+        }
+        if (!is_array($value)) {
+            continue;
+        }
+        if ($normalized === 'scripts') {
+            $data[$key] = vs_nmap_public_scripts($value);
+        } else {
+            $data[$key] = vs_scrub_scan_data($value);
+        }
+    }
+    return $data;
+}
+
+/** Strip private engine detail before embedding Nmap data in API responses. */
 function vs_nmap_public(array $scan, bool $includeXml = false): array
 {
-    $out = $scan;
-    if (!$includeXml) {
-        unset($out['xml']);
+    $xml = (string)($scan['xml'] ?? '');
+    $out = vs_scrub_scan_data($scan);
+    if ($includeXml && $xml !== '') {
+        $out['xml'] = $xml;
     }
-    $out['xml_length'] = strlen((string)($scan['xml'] ?? ''));
+    $out['xml_length'] = strlen($xml);
     return $out;
 }
 
@@ -1139,6 +1556,27 @@ function vs_nse_vulnerability_map(): array
             'solution' => 'Disable the TRACE method on the web server or reverse proxy.',
             'reference' => 'https://owasp.org/www-project-web-security-testing-guide/',
         ],
+        'http-csrf' => [
+            'id' => 'NSE-HTTP-CSRF', 'name' => 'Possible CSRF Vulnerabilities Found',
+            'cvss' => 6.8, 'cwe' => 'CWE-352',
+            'match' => '/Found the following possible CSRF vulnerabilities/i',
+            'solution' => 'Add anti-CSRF tokens to state-changing requests and validate Origin/Referer.',
+            'reference' => 'https://cwe.mitre.org/data/definitions/352.html',
+        ],
+        'http-stored-xss' => [
+            'id' => 'NSE-HTTP-STORED-XSS', 'name' => 'Stored Cross-Site Scripting (XSS)',
+            'cvss' => 6.1, 'cwe' => 'CWE-79',
+            'match' => '/Found the following stored XSS vulnerabilities/i',
+            'solution' => 'Encode output, sanitize user input and apply a strict Content-Security-Policy.',
+            'reference' => 'https://owasp.org/www-community/attacks/xss/',
+        ],
+        'http-dombased-xss' => [
+            'id' => 'NSE-HTTP-DOM-XSS', 'name' => 'Potential DOM-based Cross-Site Scripting (XSS)',
+            'cvss' => 6.1, 'cwe' => 'CWE-79',
+            'match' => '/Found the following indications of potential DOM based XSS/i',
+            'solution' => 'Avoid unsafe DOM sinks (innerHTML, eval, document.write) and sanitize client-side input.',
+            'reference' => 'https://owasp.org/www-community/attacks/DOM_Based_XSS',
+        ],
         'mysql-empty-password' => [
             'id' => 'NSE-MYSQL-EMPTY-PASSWORD', 'name' => 'MySQL Account With Empty Password',
             'cvss' => 9.8, 'cwe' => 'CWE-521', 'match' => '/empty password|password.*empty/i',
@@ -1208,6 +1646,7 @@ function vs_nse_findings(array $nmap): array
             // are not reported as vulnerabilities.
             $negative = (bool)preg_match(
                 '/\bNOT\s+VULNERABLE\b|\bnot vulnerable\b|'
+                . '\bcouldn\'t find\b|\bcould not find\b|\bfound no\b|'
                 . '\bnot\s+(?:enabled|allowed|supported|accepted)\b|'
                 . '\b(?:does not|doesn\'t|do not|don\'t)\s+(?:allow|support|accept)\b|'
                 . '\bno (?:accounts?|users?|logins?|default accounts?).{0,60}(?:empty|default)|'
@@ -1216,7 +1655,7 @@ function vs_nse_findings(array $nmap): array
                 . 'anonymous ftp login (?:denied|not allowed)|login (?:denied|failed)/i',
                 $output
             );
-            if (preg_match('/^\s*(?:ERROR|Failed to|Script execution failed)/i', $output)) {
+            if (vs_nmap_script_failed($output)) {
                 continue;
             }
             $positive = !$negative && (bool)preg_match('/\bVULNERABLE\b/i', $output);

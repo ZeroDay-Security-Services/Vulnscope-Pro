@@ -120,7 +120,8 @@ function vs_context_save(array $in): array
         ]);
         return ['ok' => true, 'name' => $name];
     } catch (Throwable $e) {
-        return ['ok' => false, 'error' => $e->getMessage()];
+        error_log('Context save: ' . $e->getMessage());
+        return ['ok' => false, 'error' => 'Context could not be saved.'];
     }
 }
 
@@ -340,7 +341,8 @@ function vs_policy_save(string $name, array $config, bool $default = false): arr
         $stmt->execute([$name, $default ? 1 : 0, json_encode($norm, JSON_UNESCAPED_UNICODE)]);
         return ['ok' => true, 'name' => $name, 'config' => $norm];
     } catch (Throwable $e) {
-        return ['ok' => false, 'error' => $e->getMessage()];
+        error_log('Policy save: ' . $e->getMessage());
+        return ['ok' => false, 'error' => 'Policy could not be saved.'];
     }
 }
 
