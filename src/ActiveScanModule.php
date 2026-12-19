@@ -1059,11 +1059,21 @@ function vs_active_scan(array $spider, string $base, array $ctx = []): array
         }
     }
 
+    $targetList = [];
+    foreach ($targets as $t) {
+        $targetList[] = [
+            'url'    => (string)($t['url'] ?? ''),
+            'method' => (string)($t['method'] ?? 'GET'),
+            'params' => array_values(array_map('strval', (array)($t['names'] ?? []))),
+        ];
+    }
+
     return [
         'alerts'      => $alerts,
         'tests_run'   => $tests,
         'requests'    => $requests,
         'targets'     => count($targets),
+        'target_list' => $targetList,
         'budget'      => $budget,
         'duration_ms' => (int)((microtime(true) - $started) * 1000),
         'summary'     => [

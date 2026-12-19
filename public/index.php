@@ -1312,7 +1312,7 @@ document.getElementById('scanForm').onsubmit=async(e)=>{
       showError(msg);return;
     }
     let j=null;try{j=await r.json()}catch(e){showError('Scan could not be completed. Please try again.');return}
-    if(j&&j.success){_last=j;renderScanResult(j,mode)}
+    if(j&&j.success){_last=j;renderScanResult(j,mode);refreshIntelForScan(j)}
     else showError((j&&typeof j.message==='string'&&j.message.trim())?j.message.trim():'Scan could not be completed. Check the target and try again.')
   }catch(err){
     if (err.name === 'AbortError') {
@@ -1345,7 +1345,7 @@ function renderScanResult(j,mode){
   if(payloads)renderPayloads(payloads);
   if(spider)renderSpider(spider);
   if(passive)renderPassive(passive.alerts||[]);
-  if(active)renderActive(active.alerts||[]);
+  if(active)renderActive(active);
   if(j.scan_stages)renderStages(j.scan_stages,j.summary||{});
   applyFilters();
 }
@@ -1814,17 +1814,29 @@ function renderPassive(alerts){
   }).join(''):'<div class="empty-s"><i class="fas fa-check-circle"></i>No passive findings.<div class="empty-hint">Security headers, cookies and disclosure checks passed.</div></div>';
   document.getElementById('passivePanel').classList.add('show');
 }
-function renderActive(alerts){
-  alerts=Array.isArray(alerts)?alerts:[];
+function renderActive(active){
+  const alerts=Array.isArray(active)?active:((active&&Array.isArray(active.alerts))?active.alerts:[]);
+  const meta=active&&!Array.isArray(active)?active:{};
+  const tests=parseInt(meta.tests_run)||0,reqs=parseInt(meta.requests)||0,targets=parseInt(meta.targets)||0;
+  const ms=parseFloat(meta.duration_ms)||0;
   const el=document.getElementById('activeAlerts');
-  document.getElementById('activeMeta').textContent=alerts.length+' confirmation'+(alerts.length!==1?'s':'');
+  const bits=[alerts.length+' confirmation'+(alerts.length!==1?'s':'')];
+  if(tests)bits.push(tests+' checks');
+  if(reqs)bits.push(reqs+' requests');
+  if(targets)bits.push(targets+' target'+(targets!==1?'s':''));
+  if(ms)bits.push((ms/1000).toFixed(1)+'s');
+  document.getElementById('activeMeta').textContent=bits.join(' · ');
+  const tlist=Array.isArray(meta.target_list)?meta.target_list:[];
+  const tlistHtml=tlist.length?'<div class="empty-hint" style="margin-top:8px;text-align:left;max-width:720px;margin-left:auto;margin-right:auto">Tested targets:<br>'+tlist.slice(0,8).map(t=>'<span style="font-family:var(--mono);font-size:8.5px;color:var(--t3)">'+esc((t.method||'GET')+' '+String(t.url||'').replace(/^https?:\/\//,''))+'</span>'+(Array.isArray(t.params)&&t.params.length?' <span class="rule-chip">'+esc(t.params.join(', '))+'</span>':'')).join('<br>')+(tlist.length>8?'<br>…and '+(tlist.length-8)+' more':'')+'</div>':'';
   el.innerHTML=alerts.length?alerts.map(a=>'<div class="alert-row"><div><span class="sev-bar '+esc(a.severity||'Info')+'">'+esc(a.severity||'Info')+'</span></div><div>'
     +'<div class="alert-name">'+esc(a.name||'Finding')+(a.confidence?' <span class="conf-chip '+String(a.confidence).toLowerCase()+'">'+esc(a.confidence)+'</span>':'')+'</div>'
     +'<div class="alert-ev">'+esc(a.evidence||'')+'</div>'
     +'<div class="alert-meta">'+(a.cwe?'<span class="cwe-chip">'+esc(a.cwe)+'</span>':'')+(a.param?'<span class="rule-chip">param: '+esc(a.param)+'</span>':'')+(a.payload?'<span class="rule-chip">payload: '+esc(String(a.payload).substring(0,34))+'</span>':'')+'</div>'
     +'<div class="ev-block sol" style="margin-top:8px"><div class="ev-lbl"><i class="fas fa-screwdriver-wrench"></i>Fix</div><div class="ev-val">'+esc(a.solution||'')+'</div></div>'
     +'</div><div style="text-align:right;font-family:var(--mono);font-size:8.5px;color:var(--t4);word-break:break-all">'+esc((a.url||'').replace(/^https?:\/\//,'').substring(0,42))+'</div></div>').join('')
-    :'<div class="empty-s"><i class="fas fa-check-circle"></i>No active findings.<div class="empty-hint">Injection, traversal and redirect rules did not confirm a vulnerability.</div></div>';
+    :'<div class="empty-s"><i class="fas fa-check-circle"></i>No confirmed vulnerabilities from active checks.'
+      +(tests?'<div class="empty-hint">Active scanner executed '+tests+' checks ('+reqs+' requests) on '+targets+' target'+(targets!==1?'s':'')+' — SQL injection, XSS, traversal, redirect, SSTI, SSRF, IDOR and HTTP method probes did not confirm an issue.</div>':'<div class="empty-hint">Injection, traversal and redirect rules did not confirm a vulnerability.</div>')
+      +tlistHtml+'</div>';
   document.getElementById('activePanel').classList.add('show');
 }
 /* ============================================================
@@ -1837,7 +1849,7 @@ function ratingChip(sev){
 async function intelLookup(){
   const q=document.getElementById('intelQ').value.trim();
   const btn=document.getElementById('intelBtn'),box=document.getElementById('intelResults');
-  if(!q)return;
+  if(!q){box.innerHTML='<div class="empty-s"><i class="fas fa-database"></i>Enter a CVE ID, vendor:product, or keyword.<div class="empty-hint">Examples: CVE-2024-3400 · apache:http_server · nginx</div></div>';return}
   btn.disabled=true;box.innerHTML='<div class="empty-s"><i class="fas fa-circle-notch fa-spin"></i>Querying intelligence sources...</div>';
   const fd=new FormData();
   if(q.includes(':')){const [v,p]=q.split(':',2);fd.append('vendor',v);fd.append('product',p);}
@@ -1866,6 +1878,29 @@ async function intelLookup(){
   finally{btn.disabled=false}
 }
 document.getElementById('intelQ').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();intelLookup()}});
+function pickScanIntelQuery(j){
+  const fs=Array.isArray(j&&j.findings)?j.findings:[];
+  const cves=fs.filter(f=>/^CVE-\d{4}-\d+$/i.test(String(f&&f.id||'')))
+    .sort((a,b)=>(Number(!!b.is_kev)-Number(!!a.is_kev))||((parseFloat(b.cvss)||0)-(parseFloat(a.cvss)||0)));
+  if(cves.length)return String(cves[0].id).toUpperCase();
+  const techs=Array.isArray(j&&j.technologies)?j.technologies:[];
+  if(techs.length&&techs[0]&&techs[0].name)return String(techs[0].name);
+  return String((j&&(j.target||(j.summary&&j.summary.target)))||'CVE-2024-3400');
+}
+function refreshIntelForScan(j){
+  const inp=document.getElementById('intelQ'),box=document.getElementById('intelResults');
+  if(!inp||!box)return;
+  const q=pickScanIntelQuery(j);
+  if(!q)return;
+  inp.value=q;
+  intelLookup();
+}
+(function(){
+  const inp=document.getElementById('intelQ');
+  if(!inp)return;
+  if(!inp.value.trim())inp.value='CVE-2024-3400';
+  intelLookup();
+})();
 async function loadHistory(){
   const box=document.getElementById('historyRows');
   box.innerHTML='<div class="empty-s"><i class="fas fa-circle-notch fa-spin"></i>Loading history...</div>';
