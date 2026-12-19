@@ -15,33 +15,102 @@ function vs_sanitize_cookie(string $cookie): string {
 
 
 
-function validate_target(string $target): array|false {
+/**
+ * Validate and resolve a target with a user-facing failure reason.
+ *
+ * @return array{ok:bool,error?:string,host?:string,ip?:string,port?:?int}
+ */
+function vs_target_validate(string $target): array {
     $target = trim($target);
-    if (empty($target)) return false;
-
-    $host = preg_replace('#^https?://#', '', $target);
-    $host = explode('/', $host)[0];
-    
-    $port_specified = null;
-    if (strpos($host, ':') !== false) {
-        $parts = explode(':', $host);
-        $host  = $parts[0];
-        $port_specified = (int)$parts[1];
+    if ($target === '') {
+        return ['ok' => false, 'error' => 'Enter a target hostname, IP address, or URL.'];
+    }
+    if (preg_match('/[\s\x00-\x1F\x7F]/', $target)) {
+        return ['ok' => false, 'error' => 'Invalid target: remove spaces from the hostname or URL.'];
+    }
+    if (preg_match('#^[a-z][a-z0-9+.\-]*://#i', $target) && !preg_match('#^https?://#i', $target)) {
+        return ['ok' => false, 'error' => 'Invalid URL: only http:// and https:// targets are supported.'];
     }
 
-    if (!preg_match('/^[a-zA-Z0-9.\-]+$/', $host)) return false;
+    $hostPart = preg_replace('#^https?://#i', '', $target);
+    $hostPart = preg_split('~[/?#]~', (string)$hostPart, 2)[0] ?? '';
+    if ($hostPart === '') {
+        return ['ok' => false, 'error' => 'Invalid hostname or URL. Enter a valid domain or IPv4 address.'];
+    }
+    if (str_contains($hostPart, '@')) {
+        return ['ok' => false, 'error' => 'Invalid target: remove credentials from the URL.'];
+    }
+    if (str_starts_with($hostPart, '[') || substr_count($hostPart, ':') > 1) {
+        return ['ok' => false, 'error' => 'Invalid hostname or URL. Enter a domain name or IPv4 address.'];
+    }
 
-    $ip = gethostbyname($host);
-    if (!filter_var($ip, FILTER_VALIDATE_IP)) return false;
+    $portSpecified = null;
+    if (str_contains($hostPart, ':')) {
+        [$hostPart, $portRaw] = explode(':', $hostPart, 2);
+        if ($portRaw === '' || !ctype_digit($portRaw) || (int)$portRaw < 1 || (int)$portRaw > 65535) {
+            return ['ok' => false, 'error' => 'Invalid port: use a number between 1 and 65535.'];
+        }
+        $portSpecified = (int)$portRaw;
+    }
+
+    $host = rtrim($hostPart, '.');
+    if ($host === '' || strlen($host) > 253) {
+        return ['ok' => false, 'error' => 'Invalid hostname or URL. Enter a valid domain or IPv4 address.'];
+    }
+
+    $isIpv4 = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+    if (!$isIpv4) {
+        $label = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?';
+        if (!preg_match('/^(?:' . $label . '\.)+' . $label . '$/', $host)) {
+            return ['ok' => false, 'error' => 'Invalid hostname or URL. Enter a valid domain (for example example.com) or IPv4 address.'];
+        }
+        $resolved = @gethostbyname($host);
+        if (!is_string($resolved) || !filter_var($resolved, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            return ['ok' => false, 'error' => 'Hostname could not be resolved. Check the spelling of the hostname or URL and try again.'];
+        }
+        $ip = $resolved;
+    } else {
+        $ip = $host;
+    }
 
     if (!ALLOW_INTERNAL_SCAN) {
         $private = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8'];
         foreach ($private as $range) {
             [$subnet, $mask] = explode('/', $range);
-            if ((ip2long($ip) & ~((1 << (32 - $mask)) - 1)) === ip2long($subnet)) return false;
+            if ((ip2long($ip) & ~((1 << (32 - $mask)) - 1)) === ip2long($subnet)) {
+                return ['ok' => false, 'error' => 'Private or internal addresses are not allowed for scanning.'];
+            }
         }
     }
-    return ['host' => $host, 'ip' => $ip, 'port' => $port_specified];
+
+    return ['ok' => true, 'host' => $host, 'ip' => $ip, 'port' => $portSpecified];
+}
+
+function validate_target(string $target): array|false {
+    $result = vs_target_validate($target);
+    if (empty($result['ok'])) return false;
+    return ['host' => $result['host'], 'ip' => $result['ip'], 'port' => $result['port'] ?? null];
+}
+
+/**
+ * Shared API helper: validate target or emit a JSON 400 with the public reason.
+ * Returns the validated target array.
+ */
+function vs_api_require_target(string $targetRaw): array {
+    $result = vs_target_validate($targetRaw);
+    if (empty($result['ok'])) {
+        http_response_code(400);
+        echo json_encode([
+            'success' => false,
+            'message' => (string)($result['error'] ?? 'Invalid or unreachable target.'),
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    return [
+        'host' => (string)$result['host'],
+        'ip'   => (string)$result['ip'],
+        'port' => $result['port'] ?? null,
+    ];
 }
 
 

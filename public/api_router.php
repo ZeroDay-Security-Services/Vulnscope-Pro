@@ -46,8 +46,7 @@ if (isset($_GET['action'])) {
     /* ---- action=nmap — standalone Nmap scan ---- */
     if ($_GET['action'] === 'nmap') {
         try {
-            $validation = validate_target(trim($_POST['target'] ?? ''));
-            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $validation = vs_api_require_target((string)($_POST['target'] ?? ''));
             $host = $validation['host'];
             $ip   = $validation['ip'];
 
@@ -158,10 +157,7 @@ if (isset($_GET['action'])) {
     /* ---- action=scan — CVE / service intelligence scan ---- */
     if ($_GET['action'] === 'scan') {
         try {
-            $target_raw = trim($_POST['target'] ?? '');
-            $validation = validate_target($target_raw);
-            if (!$validation) throw new Exception('Invalid or unreachable target. Check the hostname/IP.');
-
+            $validation = vs_api_require_target((string)($_POST['target'] ?? ''));
             $host = $validation['host'];
             $ip   = $validation['ip'];
 
@@ -312,9 +308,7 @@ if (isset($_GET['action'])) {
     /* ---- action=recon — MODULE 1 standalone ---- */
     if ($_GET['action'] === 'recon') {
         try {
-            $target_raw  = trim($_POST['target'] ?? '');
-            $validation  = validate_target($target_raw);
-            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $validation  = vs_api_require_target((string)($_POST['target'] ?? ''));
             $host = $validation['host']; $ip = $validation['ip'];
             echo json_encode(vs_scrub_scan_data(['success' => true, 'recon' => vs_module1_recon($host, $ip)]), JSON_UNESCAPED_UNICODE);
         } catch (Throwable $e) {
@@ -327,9 +321,7 @@ if (isset($_GET['action'])) {
     /* ---- action=fuzz — MODULE 2 standalone ---- */
     if ($_GET['action'] === 'fuzz') {
         try {
-            $target_raw  = trim($_POST['target'] ?? '');
-            $validation  = validate_target($target_raw);
-            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $validation  = vs_api_require_target((string)($_POST['target'] ?? ''));
             $host = $validation['host']; $ip = $validation['ip'];
             $port = (int)($_POST['port'] ?? 0);
             $tls  = $port === 443 || $port === 8443 || ($port === 0 && vs_tls_probe($host, 443));
@@ -346,9 +338,7 @@ if (isset($_GET['action'])) {
     /* ---- action=payloads — MODULE 3 standalone ---- */
     if ($_GET['action'] === 'payloads') {
         try {
-            $target_raw  = trim($_POST['target'] ?? '');
-            $validation  = validate_target($target_raw);
-            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $validation  = vs_api_require_target((string)($_POST['target'] ?? ''));
             $host = $validation['host']; $ip = $validation['ip'];
             $port = (int)($_POST['port'] ?? 0);
             $tls  = $port === 443 || $port === 8443 || ($port === 0 && vs_tls_probe($host, 443));
@@ -367,9 +357,7 @@ if (isset($_GET['action'])) {
     if ($_GET['action'] === 'full') {
         try {
             $t0 = microtime(true);
-            $target_raw  = trim($_POST['target'] ?? '');
-            $validation  = validate_target($target_raw);
-            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $validation  = vs_api_require_target((string)($_POST['target'] ?? ''));
             $host = $validation['host']; $ip = $validation['ip'];
             $cookie = vs_sanitize_cookie(trim((string)($_POST['cookie'] ?? '')));
 
@@ -521,9 +509,7 @@ if (isset($_GET['action'])) {
     /* ---- action=deep — full advanced assessment ---- */
     if ($_GET['action'] === 'deep') {
         try {
-            $target_raw = trim($_POST['target'] ?? '');
-            $validation = validate_target($target_raw);
-            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $validation = vs_api_require_target((string)($_POST['target'] ?? ''));
 
             $opts = [
                 'profile' => (string)($_POST['profile'] ?? $_GET['profile'] ?? 'balanced'),
@@ -549,8 +535,7 @@ if (isset($_GET['action'])) {
     /* ---- action=spider — crawl only ---- */
     if ($_GET['action'] === 'spider') {
         try {
-            $validation = validate_target(trim($_POST['target'] ?? ''));
-            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $validation = vs_api_require_target((string)($_POST['target'] ?? ''));
             $host = $validation['host'];
             $port = (int)($_POST['port'] ?? 0) ?: (int)($validation['port'] ?? 0);
             $tls  = $port ? in_array($port, [443, 8443, 9443], true) : vs_tls_probe($host, 443);
@@ -573,8 +558,7 @@ if (isset($_GET['action'])) {
     /* ---- action=passive | active — crawl, then one rule engine ---- */
     if ($_GET['action'] === 'passive' || $_GET['action'] === 'active') {
         try {
-            $validation = validate_target(trim($_POST['target'] ?? ''));
-            if (!$validation) throw new Exception('Invalid or unreachable target.');
+            $validation = vs_api_require_target((string)($_POST['target'] ?? ''));
             $host = $validation['host'];
             $port = (int)($_POST['port'] ?? 0) ?: (int)($validation['port'] ?? 0);
             $tls  = $port ? in_array($port, [443, 8443, 9443], true) : vs_tls_probe($host, 443);

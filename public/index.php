@@ -338,13 +338,23 @@ body{background:var(--bg-root);color:var(--t1);font-family:var(--font);overflow-
 /* ============================================================
    MODULAR PIPELINE UI (Modules 1-4)
    ============================================================ */
-.scan-mode{background:rgba(255,255,255,.03);border:1px solid var(--border2);border-radius:var(--r8);color:var(--t1);font-family:var(--mono);font-size:11px;padding:0 10px;height:38px;cursor:pointer;outline:none;transition:var(--ease)}
+.mode-dd{position:relative;min-width:248px;flex:0 1 280px}
+.scan-mode{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(255,255,255,.03);border:1px solid var(--border2);border-radius:var(--r8);color:var(--t1);font-family:var(--mono);font-size:11px;padding:0 12px;height:38px;cursor:pointer;outline:none;transition:var(--ease);text-align:left}
+.scan-mode:hover{background:rgba(255,255,255,.05);border-color:var(--accent-border)}
+.scan-mode:focus,.mode-dd.open .scan-mode{border-color:var(--accent-border);box-shadow:0 0 0 2px var(--accent-glow)}
+.mode-caret{color:var(--t3);font-size:9px;transition:transform .2s ease;flex-shrink:0}
+.mode-dd.open .mode-caret{transform:rotate(180deg)}
+.mode-menu{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:80;display:none;flex-direction:column;gap:2px;padding:5px;background:#07101d;border:1px solid var(--border2);border-radius:10px;box-shadow:0 16px 36px rgba(0,0,0,.55),0 0 0 1px rgba(6,182,212,.08)}
+.mode-dd.open .mode-menu{display:flex}
+.mode-item{display:flex;align-items:center;gap:8px;width:100%;border:none;background:transparent;color:var(--t2);font-family:var(--mono);font-size:11px;text-align:left;padding:9px 10px;border-radius:7px;cursor:pointer;transition:var(--ease);white-space:nowrap}
+.mode-item:hover,.mode-item:focus{background:rgba(6,182,212,.1);color:var(--t1);outline:none}
+.mode-item.active{background:linear-gradient(135deg,rgba(6,182,212,.18),rgba(59,130,246,.16));color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-border)}
+.mode-item .fa-check{margin-left:auto;font-size:9px;opacity:0}
+.mode-item.active .fa-check{opacity:1}
 .auth-row{margin-top:10px;display:flex;gap:10px;align-items:center}
 .auth-inp{flex:1;background:rgba(255,255,255,.03);border:1px solid var(--border2);border-radius:var(--r8);color:var(--t1);font-family:var(--mono);font-size:11.5px;padding:0 12px;height:34px;outline:none;transition:var(--ease)}
 .auth-inp:focus{border-color:var(--accent-border);box-shadow:0 0 0 2px var(--accent-glow)}
 .auth-lbl{font-family:var(--mono);font-size:10px;color:var(--t3);white-space:nowrap;display:flex;align-items:center;gap:6px}
-.scan-mode:focus{border-color:var(--accent-border);box-shadow:0 0 0 2px var(--accent-glow)}
-.scan-mode option{background:#0a121e;color:var(--t1)}
 .vs-panel{display:none}.vs-panel.show{display:block;animation:cin .3s ease both}
 .vs-table{width:100%;border-collapse:collapse;font-size:12.5px}
 .vs-table th{font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:#9fd8e8;text-align:left;padding:9px 14px;border-bottom:1px solid var(--border2)}
@@ -368,7 +378,7 @@ body{background:var(--bg-root);color:var(--t1);font-family:var(--font);overflow-
 .recon-cell .rc-v{font-family:var(--mono);font-size:12.5px;color:var(--t1);line-height:1.8;word-break:break-word}
 .rc-dim{color:var(--t3);font-size:11px}
 .whois-pre{max-height:300px;overflow:auto;padding:16px 18px;margin:0;font-family:var(--mono);font-size:12px;line-height:1.8;color:#c9d5e3;white-space:pre-wrap;word-break:break-word}
-@media(max-width:768px){.recon-grid{grid-template-columns:1fr}.scan-mode{width:100%;height:36px}}
+@media(max-width:768px){.recon-grid{grid-template-columns:1fr}.mode-dd{width:100%;min-width:0}.scan-mode{width:100%;height:36px}}
 /* ============================================================
    V6.0 — ADVANCED SCANNER UI (profiles, stages, new modules)
    ============================================================ */
@@ -633,11 +643,18 @@ foreach ($_alist as $_ak => $_al):
             <input type="text" id="target" placeholder="Target IP or domain  e.g. 192.168.1.1 or example.com" autocomplete="off" spellcheck="false">
             <i class="fas fa-crosshairs inp-ico"></i>
           </div>
-          <select id="scanMode" class="scan-mode" aria-label="Scan mode">
-            <option value="deep" selected>Deep Scan (Full Assessment)</option>
-            <option value="nmap">Nmap &mdash; Port &amp; Service Scan (NSE)</option>
-            <option value="scan">CVE Intelligence (service scan)</option>
-          </select>
+          <div class="mode-dd" id="scanModeDD">
+            <button type="button" class="scan-mode" id="scanModeBtn" aria-haspopup="listbox" aria-expanded="false" aria-controls="scanModeMenu">
+              <span id="scanModeLabel">Deep Scan (Full Assessment)</span>
+              <i class="fas fa-chevron-down mode-caret"></i>
+            </button>
+            <div class="mode-menu" id="scanModeMenu" role="listbox" aria-label="Scan mode">
+              <button type="button" class="mode-item active" role="option" aria-selected="true" data-value="deep">Deep Scan (Full Assessment)<i class="fas fa-check"></i></button>
+              <button type="button" class="mode-item" role="option" aria-selected="false" data-value="nmap">Nmap &mdash; Port &amp; Service Scan (NSE)<i class="fas fa-check"></i></button>
+              <button type="button" class="mode-item" role="option" aria-selected="false" data-value="scan">CVE Intelligence (service scan)<i class="fas fa-check"></i></button>
+            </div>
+            <input type="hidden" id="scanMode" value="deep">
+          </div>
           <button type="submit" id="btn"><i class="fas fa-shield-virus"></i>Launch Assessment</button>
         </div>
       </form>
@@ -1213,10 +1230,56 @@ function renderApiStatus(as){
   const html=keys.map(k=>{const v=as[k];const ok=apiStatusOk(v);return '<div class="sb-api-row"><div class="sb-api-name"><span class="dot '+(ok?'dot-on':'dot-off')+'"></span>'+esc(lbl[k]||k.toUpperCase())+'</div><span class="api-badge '+(ok?'on':'off')+'">'+(ok?'Active':'Offline')+'</span></div>'}).join('');
   document.getElementById('apiStatusDisplay').innerHTML=html;
 }
+function validateTargetInput(raw){
+  const t=String(raw||'').trim();
+  if(!t)return 'Enter a target hostname, IP address, or URL.';
+  if(/\s/.test(t))return 'Invalid target: remove spaces from the hostname or URL.';
+  if(/^[a-z][a-z0-9+.-]*:\/\//i.test(t)&&!/^https?:\/\//i.test(t))return 'Invalid URL: only http:// and https:// targets are supported.';
+  let host=t.replace(/^https?:\/\//i,'').split(/[/?#]/)[0]||'';
+  if(!host)return 'Invalid hostname or URL. Enter a valid domain or IPv4 address.';
+  if(host.includes('@'))return 'Invalid target: remove credentials from the URL.';
+  if(host.startsWith('[')||(host.match(/:/g)||[]).length>1)return 'Invalid hostname or URL. Enter a domain name or IPv4 address.';
+  if(host.includes(':')){
+    const parts=host.split(':'),p=parts[1];
+    if(!/^\d+$/.test(p||'')||+p<1||+p>65535)return 'Invalid port: use a number between 1 and 65535.';
+    host=parts[0];
+  }
+  host=host.replace(/\.$/,'');
+  if(!host||host.length>253)return 'Invalid hostname or URL. Enter a valid domain or IPv4 address.';
+  const ipv4=/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+  if(!ipv4.test(host)){
+    const label='[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?';
+    if(!(new RegExp('^(?:'+label+'\\.)+'+label+'$')).test(host))return 'Invalid hostname or URL. Enter a valid domain (for example example.com) or IPv4 address.';
+  }
+  return '';
+}
+(function(){
+  const dd=document.getElementById('scanModeDD');if(!dd)return;
+  const btn=document.getElementById('scanModeBtn'),menu=document.getElementById('scanModeMenu'),input=document.getElementById('scanMode'),label=document.getElementById('scanModeLabel');
+  const items=Array.from(menu.querySelectorAll('.mode-item'));
+  const setOpen=open=>{dd.classList.toggle('open',open);btn.setAttribute('aria-expanded',open?'true':'false')};
+  const choose=item=>{
+    items.forEach(x=>{const on=x===item;x.classList.toggle('active',on);x.setAttribute('aria-selected',on?'true':'false')});
+    input.value=item.dataset.value;label.textContent=item.textContent.trim();setOpen(false);btn.focus();
+  };
+  btn.addEventListener('click',e=>{e.stopPropagation();setOpen(!dd.classList.contains('open'))});
+  btn.addEventListener('keydown',e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();setOpen(true);(items.find(x=>x.classList.contains('active'))||items[0]).focus()}});
+  items.forEach((item,idx)=>{
+    item.addEventListener('click',()=>choose(item));
+    item.addEventListener('keydown',e=>{
+      if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();items[(idx+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus()}
+      else if(e.key==='Enter'||e.key===' '){e.preventDefault();choose(item)}
+      else if(e.key==='Escape'){e.preventDefault();setOpen(false);btn.focus()}
+    });
+  });
+  document.addEventListener('click',e=>{if(!dd.contains(e.target))setOpen(false)});
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&dd.classList.contains('open')){setOpen(false);btn.focus()}});
+})();
 document.getElementById('scanForm').onsubmit=async(e)=>{
   e.preventDefault();
   const t=document.getElementById('target').value.trim(),btn=document.getElementById('btn'),ldr=document.getElementById('loader');
   if(!t)return showError('No target specified.');
+  const targetError=validateTargetInput(t);if(targetError)return showError(targetError);
   const mode=document.getElementById('scanMode').value;
   btn.disabled=true;ldr.classList.add('show');startLdr();
   document.getElementById('results').classList.remove('show');document.getElementById('results').style.display='none';
@@ -1243,10 +1306,14 @@ document.getElementById('scanForm').onsubmit=async(e)=>{
     });
     clearTimeout(timeoutId);
 
-    if(!r.ok){showError('Scan could not be completed. Check the target and try again.');return}
+    if(!r.ok){
+      let msg='Scan could not be completed. Check the target and try again.';
+      try{const ej=await r.json();if(ej&&typeof ej.message==='string'&&ej.message.trim())msg=ej.message.trim()}catch(_){}
+      showError(msg);return;
+    }
     let j=null;try{j=await r.json()}catch(e){showError('Scan could not be completed. Please try again.');return}
     if(j&&j.success){_last=j;renderScanResult(j,mode)}
-    else showError('Scan could not be completed. Check the target and try again.')
+    else showError((j&&typeof j.message==='string'&&j.message.trim())?j.message.trim():'Scan could not be completed. Check the target and try again.')
   }catch(err){
     if (err.name === 'AbortError') {
       showError('Scan timed out. The target may be unreachable.');
