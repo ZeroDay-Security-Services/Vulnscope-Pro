@@ -644,7 +644,7 @@ foreach ($_alist as $_ak => $_al):
       <div id="loader">
         <div class="ld-spin"></div>
         <div class="ld-bar-wrap">
-          <div class="ld-txt" id="ldtxt"><i class="fas fa-circle-notch fa-spin" style="margin-right:6px"></i>Initializing scan engine...</div>
+          <div class="ld-txt" id="ldtxt">Initializing scan engine...</div>
           <div class="ld-track"><div class="ld-fill"></div></div>
         </div>
       </div>
@@ -1068,7 +1068,7 @@ function ctr(el,to,dur=900){const s=performance.now(),f=parseInt(el.innerText)||
 const LDR_MSGS=['Resolving target & DNS...','Recon: enumerating ports and services...','Spider: mapping routes, forms and API endpoints...','Fuzzing sensitive paths and backups...','Passive rules: headers, cookies, CORS, disclosure...','Active rules: injection, traversal, redirect, SSRF, XXE, JWT...','Correlating NVD / VulnLookup / EPSS / KEV...','Computing exploit hazard (EPSS × KEV × controls)...','Scoring and compiling findings...'];
 let _lm=0,_lt=null;
 function startLdr(){_lm=0;updLdr();_lt=setInterval(updLdr,2600)}
-function updLdr(){const el=document.getElementById('ldtxt');if(el)el.innerHTML='<i class="fas fa-circle-notch fa-spin" style="margin-right:6px"></i>'+LDR_MSGS[_lm%LDR_MSGS.length];_lm++}
+function updLdr(){const el=document.getElementById('ldtxt');if(el)el.textContent=LDR_MSGS[_lm%LDR_MSGS.length];_lm++}
 function stopLdr(){clearInterval(_lt)}
 function riskMeta(s){if(s>=80)return['Critical Risk','r-critical'];if(s>=60)return['High Risk','r-high'];if(s>=40)return['Medium Risk','r-medium'];if(s>=15)return['Low Risk','r-low'];return['Minimal Risk','r-info']}
 /* ---- Modular pipeline renderers (Modules 1-4) ---- */
